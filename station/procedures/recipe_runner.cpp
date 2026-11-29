@@ -581,20 +581,30 @@ std::exception_ptr performSafetyCleanup(RuntimeState &rt, std::exception_ptr fai
                                             error, sizeof error), error);
             });
         }
-        std::vector<std::string> uniqueStandbyOvens = rt.ovensToStandby;
-        for (const auto &ov : rt.recipe.standbyOvens) {
-            if (std::find(uniqueStandbyOvens.begin(), uniqueStandbyOvens.end(), ov) == uniqueStandbyOvens.end())
-                uniqueStandbyOvens.push_back(ov);
-        }
-        for (auto it = uniqueStandbyOvens.rbegin(); it != uniqueStandbyOvens.rend(); ++it) {
-            const auto itDev = rt.devices.find(*it);
+        // Reverse of "ovens registered by an attempted step (registration order), then explicitly
+        // configured ovens that were never reached (config order)". Iterating the existing
+        // collections keeps the merged, de-duplicated order without building the temporary standby
+        // list; the rest of the cleanup path is not claimed to be allocation-free (checkStatus and
+        // the diagnostic text may still allocate). A step registers its oven before the set/wait
+        // attempt, so a failed attempt is still covered; a configured-only oven is covered even
+        // when its step was never reached; anything else is left alone.
+        const auto stopStandbyOven = [&](const std::string &alias) {
+            const auto itDev = rt.devices.find(alias);
             if (itDev == rt.devices.end() || !itDev->second)
-                continue;
+                return;
             cleanup.attempt(nullptr, [&] {
                 char error[1024]{};
                 checkStatus(IR_StopOven(itDev->second, error, sizeof error), error);
             });
+        };
+        for (auto it = rt.recipe.standbyOvens.rbegin(); it != rt.recipe.standbyOvens.rend(); ++it) {
+            if (std::find(rt.ovensToStandby.begin(), rt.ovensToStandby.end(), *it) !=
+                rt.ovensToStandby.end())
+                continue; // also registered at runtime; handled at its runtime position below
+            stopStandbyOven(*it);
         }
+        for (auto it = rt.ovensToStandby.rbegin(); it != rt.ovensToStandby.rend(); ++it)
+            stopStandbyOven(*it);
     }
     rt.lease.reset();
     for (auto it = rt.devices.rbegin(); it != rt.devices.rend(); ++it) {

@@ -678,6 +678,117 @@ def exercise_serial_open_errors(sdk):
         assert handle.value == 0, (kind, handle.value, msg)
 
 
+class _OrderedOven(GwsStenOven):
+    """Oven simulator that appends every answered request to a shared, ordered log."""
+
+    def __init__(self, address, log):
+        super().__init__(address=address, auto_track=True)
+        self._log = log
+
+    def handle(self, request):
+        reply = super().handle(request)
+        if reply is not None:
+            self._log.append(request.decode("ascii", errors="replace").strip())
+        return reply
+
+
+def _standby_order(log):
+    return [entry.split(",", 1)[0] for entry in log if entry.upper().endswith("MODE, STANDBY")]
+
+
+def exercise_recipe_oven_standby(sdk, fixture_dir: Path, work_dir: Path):
+    """Safety cleanup: merged/de-duplicated reverse order, no temporary container, failed and
+    unreached steps covered exactly as specified (recipe_instruments.cpp registers before the
+    set attempt; configured-only ovens are covered; untouched ones are left alone)."""
+    log = []
+    oven_a = _OrderedOven(1, log)
+    oven_b = _OrderedOven(2, log)
+    oven_c = _OrderedOven(3, log)
+    oven_d = GwsStenOven(address=4)  # present in the station, never used
+
+    def stabilization(step_id, device, target):
+        return {
+            "id": step_id, "type": "oven_stabilize", "device": device,
+            "target_c": target, "tolerance_c": 0.5, "stable_window_ms": 30,
+            "timeout_ms": 1500, "require_no_alarm": True, "standby_after_run": True,
+        }
+
+    station = {
+        "schemav": 1,
+        "acquisition": {"backend": "raw_replay", "source": str(fixture_dir), "valid_bits": 16},
+        "devices": {
+            "oven_a": {"kind": "gws-sten", "connection": {"host": "127.0.0.1", "tcp_port": 0, "timeout_ms": 400, "address": 1}},
+            "oven_b": {"kind": "gws-sten", "connection": {"host": "127.0.0.1", "tcp_port": 0, "timeout_ms": 400, "address": 2}},
+            "oven_c": {"kind": "gws-sten", "connection": {"host": "127.0.0.1", "tcp_port": 0, "timeout_ms": 400, "address": 3}},
+            "oven_d": {"kind": "gws-sten", "connection": {"host": "127.0.0.1", "tcp_port": 0, "timeout_ms": 400, "address": 4}},
+        },
+    }
+    with EphemeralTcpServer(oven_a, b"\r\n") as srv_a, \
+            EphemeralTcpServer(oven_b, b"\r\n") as srv_b, \
+            EphemeralTcpServer(oven_c, b"\r\n") as srv_c, \
+            EphemeralTcpServer(oven_d, b"\r\n") as srv_d:
+        ports = {"oven_a": srv_a.port, "oven_b": srv_b.port, "oven_c": srv_c.port, "oven_d": srv_d.port}
+        for alias, port in ports.items():
+            station["devices"][alias]["connection"]["tcp_port"] = port
+
+        station_bytes = json.dumps(station).encode("utf-8")
+
+        # 1. Order and de-duplication: runtime order [A, B] (A registered by two steps, once),
+        #    then configured-only [C]; reversed => C, B, A.
+        oven_a.commands.clear()
+        oven_b.commands.clear()
+        oven_c.commands.clear()
+        oven_d.commands.clear()
+        log.clear()
+        order_recipe = {
+            "schemav": 1,
+            "recipe_id": "oven-standby-order",
+            "steps": [
+                stabilization("a1", "oven_a", 30.0),
+                stabilization("a2", "oven_a", 31.0),
+                stabilization("b1", "oven_b", 32.0),
+            ],
+            "safety": {"oven_standby": ["oven_c"]},
+        }
+        out = work_dir / "oven-standby-order-out"
+        res = RecipeResult()
+        check(sdk.IR_RunRecipeJson, station_bytes, json.dumps(order_recipe).encode("utf-8"),
+              str(out).encode("utf-8"), None, c.byref(res))
+        assert res.cleanup_status == 0, res.cleanup_status
+        assert _standby_order(log) == ["3", "2", "1"], (log,)
+        assert sum(1 for entry in log if entry.startswith("1,") and entry.upper().endswith("MODE, STANDBY")) == 1, log
+        assert not [cmd for cmd in oven_d.commands if cmd.upper().endswith("MODE, STANDBY")], oven_d.commands
+
+        # 2. Failure and not-reached: A's set fails (registered before the attempt), B is never
+        #    reached, C is configured-only, D is untouched. Cleanup order: C, A.
+        for oven in (oven_a, oven_b, oven_c):
+            oven.drop_command = ""
+            oven.drop_count = 0
+            oven.mode = "STANDBY"
+            oven.commands.clear()
+        oven_d.commands.clear()
+        log.clear()
+        oven_a.drop_command = "TEMP, S"
+        oven_a.drop_count = 10
+        fail_recipe = {
+            "schemav": 1,
+            "recipe_id": "oven-standby-failure",
+            "steps": [stabilization("a1", "oven_a", 30.0), stabilization("b1", "oven_b", 32.0)],
+            "safety": {"oven_standby": ["oven_c"]},
+        }
+        fail_out = work_dir / "oven-standby-failure-out"
+        res = RecipeResult()
+        message = check(sdk.IR_RunRecipeJson, station_bytes,
+                        json.dumps(fail_recipe).encode("utf-8"), str(fail_out).encode("utf-8"),
+                        None, c.byref(res), expected=IR_IO_ERROR)
+        assert message, "a failed recipe must report a diagnostic"
+        assert res.cleanup_status == 0, res.cleanup_status
+        assert _standby_order(log) == ["3", "1"], (log,)
+        record = json.loads((fail_out / "result.json").read_text(encoding="utf-8"))
+        assert record["run_status"] == "ERROR", record["run_status"]
+        assert not [cmd for cmd in oven_d.commands if cmd.upper().endswith("MODE, STANDBY")], oven_d.commands
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
@@ -715,6 +826,7 @@ def main():
             sdk, oven, oven_srv.port, dmm, dmm_srv.port, det, det_srv.port,
             cooler, cooler_srv.port, fixture_dir, work_dir
         )
+        exercise_recipe_oven_standby(sdk, fixture_dir, work_dir)
 
 
 if __name__ == "__main__":
