@@ -226,6 +226,20 @@ int32_t execSlowCancel(const IRHostCallbacks *host, IRGeometry, const char *, ch
             return IR_NULL_POINTER;
         for (int i = 0; i < 500; ++i) {
             if (host->is_cancelled(host->host_ctx)) {
+                // The cancellation gate runs before argument/binding validation and before any
+                // allocation, so even an undeclared output key must report IR_CANCELLED here.
+                if (!host->alloc_double_map || !host->alloc_byte_mask) {
+                    writeErr(err, errBytes, "alloc callbacks missing in slow plugin");
+                    return IR_NULL_POINTER;
+                }
+                double *map = nullptr;
+                uint8_t *mask = nullptr;
+                const int32_t mapStatus = host->alloc_double_map(host->host_ctx, "cancel_gate_probe", 1, 1, &map);
+                const int32_t maskStatus = host->alloc_byte_mask(host->host_ctx, "cancel_gate_probe", 1, 1, &mask);
+                if (mapStatus != IR_CANCELLED || maskStatus != IR_CANCELLED || map != nullptr || mask != nullptr) {
+                    writeErr(err, errBytes, "alloc cancel gate missing after cancellation");
+                    return IR_COMPUTATION_FAILED;
+                }
                 writeErr(err, errBytes, "Cancelled inside slow plugin");
                 return IR_CANCELLED;
             }

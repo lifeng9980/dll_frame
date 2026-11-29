@@ -1037,6 +1037,75 @@ void testPreflightRejections()
     CHECK(nestedFailureResult.failed_step_index == 1);
 }
 
+void testProductStationLifecycleRejected()
+{
+    // A product station (role-based detector/cooler power lifecycle) belongs to Station/BenchHub.
+    // The native recipe engine must reject it before any device I/O, and must not guess channels.
+    auto station = makeStation("unused-product-source");
+    station["devices"] = {
+        {"main", {{"kind", "it6332a"},
+                  {"connection", {{"visa_resource", "USB0::0x2EC7::0x6332::TEST::INSTR"}}}}}
+    };
+    station["roles"] = {
+        {"detector_power", {{"device", "main"}, {"channel", 1}}},
+        {"cooler_power", {{"device", "main"}, {"channel", 2}}}
+    };
+    const Json recipe{
+        {"schemav", 1},
+        {"recipe_id", "product-lifecycle"},
+        {"steps", Json::array({
+            {{"id", "cooler"}, {"type", "power_output"}, {"device", "main"},
+             {"channel", 2}, {"enabled", true}, {"off_after_run", true}},
+            {{"id", "detector"}, {"type", "power_output"}, {"device", "main"},
+             {"channel", 1}, {"enabled", true}, {"off_after_run", true}}
+        })}
+    };
+    const auto stationText = station.dump();
+    const auto recipeText = recipe.dump();
+    char error[1024]{};
+
+    const int32_t checkStatus = IR_CheckRecipeJson(stationText.c_str(), recipeText.c_str(),
+                                                   error, sizeof error);
+    CHECK(checkStatus == IR_UNSUPPORTED);
+    CHECK(std::string(error).find("Station/BenchHub") != std::string::npos);
+
+    const auto destination = gTempRoot / "product-lifecycle-out";
+    std::error_code ec;
+    fs::remove_all(destination, ec);
+    IRRecipeResult summary{};
+    const int32_t runStatus = IR_RunRecipeJson(stationText.c_str(), recipeText.c_str(),
+                                               utf8(destination).c_str(), nullptr, &summary,
+                                               error, sizeof error);
+    CHECK(runStatus == IR_UNSUPPORTED);
+    CHECK(std::string(error).find("Station/BenchHub") != std::string::npos);
+    // Rejected in the validate stage: no device was opened, so nothing was written to any
+    // instrument and the safety cleanup had nothing to switch off.
+    CHECK(summary.failed_stage == IR_RECIPE_STAGE_VALIDATE);
+    CHECK(summary.completed_frames == 0);
+    CHECK(summary.cleanup_status == IR_OK);
+    // The only artifact is the documented diagnostic result.json: no batches, no step records and
+    // no instrument readings.
+    int artifactCount = 0;
+    for (const auto &entry : fs::recursive_directory_iterator(destination))
+        if (entry.is_regular_file()) ++artifactCount;
+    CHECK(artifactCount == 1);
+    const auto diagnostic = Json::parse(readText(destination / "result.json"));
+    CHECK(diagnostic.at("run_status") == "ERROR");
+    CHECK(diagnostic.at("error_code") == IR_UNSUPPORTED);
+    CHECK(diagnostic.at("failed_stage") == IR_RECIPE_STAGE_VALIDATE);
+    CHECK(diagnostic.at("raw_saved") == false);
+    CHECK(diagnostic.at("saved_batches").empty());
+    CHECK(diagnostic.at("step_records").empty());
+    CHECK(diagnostic.at("instrument_readings").empty());
+    CHECK(diagnostic.at("metrics").empty());
+    CHECK(diagnostic.at("cleanup_status") == IR_OK);
+
+    // The gate is keyed on the product lifecycle declaration, never on "more than one power
+    // channel": the identical generic two-rail recipe stays valid without the roles block.
+    station.erase("roles");
+    CHECK(IR_CheckRecipeJson(station.dump().c_str(), recipeText.c_str(), error, sizeof error) == IR_OK);
+}
+
 void testGaussianFilterAndFlickerDetectV2()
 {
     TempDirGuard root("gaussian_flicker_v2");
@@ -1529,6 +1598,7 @@ int main(int argc, char **argv)
     run("testBurstCsvQuotesMetricNames", [] { testBurstCsvQuotesMetricNames(); });
     run("testPreflightRejections", [] { testPreflightRejections(); });
     run("testInstrumentConnectionPreflight", [] { testInstrumentConnectionPreflight(); });
+    run("testProductStationLifecycleRejected", [] { testProductStationLifecycleRejected(); });
     run("testGaussianFilterAndFlickerDetectV2", [] { testGaussianFilterAndFlickerDetectV2(); });
     run("testFft2dPipelineV2", [] { testFft2dPipelineV2(); });
     run("testRunRecipeJsonExStepCallbacks", [] { testRunRecipeJsonExStepCallbacks(); });

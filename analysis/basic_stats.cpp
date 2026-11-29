@@ -1,11 +1,41 @@
 #include "IR_analysis.h"
 #include "api_common.h"
 #include "matrix_view.h"
+#include "ir_build_info.h"
+
+#include <cstddef>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
+
+#ifndef IR_ANALYSIS_VERSION
+#define IR_ANALYSIS_VERSION "0.0.0"
+#endif
+
+#ifndef IR_SDK_ABI_VERSION
+#define IR_SDK_ABI_VERSION 0u
+#endif
+
+#ifndef IR_SDK_BUILD_ID
+#define IR_SDK_BUILD_ID "abi0|unknown|unknown|unknown|unknown"
+#endif
+
+#ifndef IR_SDK_BUILD_ID_RECORD_PREFIX
+#define IR_SDK_BUILD_ID_RECORD_PREFIX "IRSDK-ID/"
+#endif
+
+#ifndef IR_SDK_BUILD_ID_RECORD
+#define IR_SDK_BUILD_ID_RECORD IR_SDK_BUILD_ID_RECORD_PREFIX IR_SDK_BUILD_ID
+#endif
+
+namespace {
+// Same bounded record as IR_station: prefix + payload + NUL, and the query returns the payload.
+constexpr char kBuildIdRecord[] = IR_SDK_BUILD_ID_RECORD;
+constexpr size_t kBuildIdPayloadOffset = sizeof(IR_SDK_BUILD_ID_RECORD_PREFIX) - 1;
+static_assert(kBuildIdPayloadOffset < sizeof(kBuildIdRecord), "build identity record is empty");
+} // namespace
 
 using namespace ir::api;
 using ir::analysis::dispatchRawArrayView;
@@ -54,6 +84,16 @@ void frameStatisticsCore(const T *frames, int32_t frameCount, int64_t pixelCount
 extern "C" const char *IR_AnalysisVersion(void)
 noexcept{
     return IR_ANALYSIS_VERSION;
+}
+
+extern "C" uint32_t IR_AnalysisAbiVersion(void)
+noexcept{
+    return IR_SDK_ABI_VERSION;
+}
+
+extern "C" const char *IR_AnalysisBuildId(void)
+noexcept{
+    return kBuildIdRecord + kBuildIdPayloadOffset;
 }
 
 // Welford 更新逐像元均值和平方差，避免高直流背景下的减法消差。

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Combine CMake install prefixes into a checked Windows-only or dual-platform SDK archive."""
+"""Combine CMake install prefixes into a checked Windows-only or dual-platform SDK archive.
+
+Before any file is staged, each platform's IR_station/IR_analysis must report one ABI and one
+build identity (read-only scan of the bytes generated from ir_build_info.h). The gate fails
+closed on missing, ambiguous, malformed or mixed identities; it is a structural check, not a
+signature, and the two platforms are never compared with each other.
+"""
 
 import argparse
 import hashlib
@@ -76,6 +82,92 @@ DEBUG_CRT_DLL_RE = re.compile(
     r"(?:concrt|vccorlib|vcamp|vcomp)[0-9]{2,3}d)\.dll",
     re.IGNORECASE,
 )
+
+
+# The ABI/build identity that station/version.cpp and analysis/basic_stats.cpp embed is one bounded,
+# marker-prefixed record derived from the same macro IR_*BuildId() returns a pointer into:
+#
+#     "IRSDK-ID/" IR_SDK_BUILD_ID "\0"      (payload returned by IR_StationBuildId / IR_AnalysisBuildId)
+#
+# The gate below reads that record; it never executes or loads the binary, and it is a structural
+# identity check, not a signature (a forged library can carry any bytes). The prefix anchors the
+# record, so bytes before it do not matter; the payload must be NUL-terminated and must match the
+# anchored pattern exactly, so a longer or damaged token can never be truncated to a valid prefix.
+BUILD_ID_RECORD_PREFIX = b"IRSDK-ID/"
+BUILD_ID_PATTERN = re.compile(
+    rb"abi[0-9]{1,5}\|[A-Za-z0-9._-]{1,64}\|[A-Za-z0-9._-]{1,32}\|"
+    rb"[A-Za-z0-9._-]{1,48}\|[A-Za-z0-9._-]{1,32}\|[0-9a-f]{16}")
+BUILD_ID_PAYLOAD_MAX = 200
+
+PLATFORM_LIBRARIES = {
+    "windows-x64": ("bin/IR_station.dll", "bin/IR_analysis.dll"),
+    "linux-x86_64": ("lib/libIR_station.so", "lib/libIR_analysis.so"),
+}
+
+
+def read_embedded_build_identity(path):
+    """Return ``(abi, build_id)`` from the bounded identity record embedded in one library.
+
+    Read-only byte scan; the binary is never executed. Every marker occurrence must be followed by
+    a NUL-terminated payload that matches the pattern exactly: a malformed or unterminated record
+    fails closed (also when a valid record is present), and several records must be byte-identical.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"Required SDK library is missing: {path}")
+    data = path.read_bytes()
+    payloads = set()
+    offset = 0
+    while True:
+        marker = data.find(BUILD_ID_RECORD_PREFIX, offset)
+        if marker < 0:
+            break
+        payload_start = marker + len(BUILD_ID_RECORD_PREFIX)
+        terminator = data.find(b"\0", payload_start)
+        if terminator < 0 or terminator - payload_start > BUILD_ID_PAYLOAD_MAX:
+            raise ValueError(
+                f"{path.name}: damaged ABI/build identity record at byte {marker} "
+                "(unterminated or oversized)")
+        payload = data[payload_start:terminator]
+        if BUILD_ID_PATTERN.fullmatch(payload) is None:
+            raise ValueError(
+                f"{path.name}: malformed ABI/build identity record {payload[:80]!r}")
+        payloads.add(payload)
+        offset = terminator
+    if not payloads:
+        raise ValueError(
+            f"{path.name}: no embedded ABI/build identity record; the library was built without "
+            "the generated ir_build_info.h metadata")
+    if len(payloads) > 1:
+        raise ValueError(
+            f"{path.name}: ambiguous ABI/build identity ({len(payloads)} distinct records)")
+    payload = payloads.pop()
+    abi = int(payload[3:].split(b"|", 1)[0])
+    if abi < 1:
+        raise ValueError(f"{path.name}: invalid ABI version in build identity record {payload!r}")
+    return abi, payload.decode("ascii")
+
+
+def verify_platform_identity(install_dir, platform):
+    """One platform's station and analysis must report one ABI and one build identity.
+
+    Both libraries of a platform come from the same build, so their identity records are equal.
+    The two platforms normally differ (compiler/architecture and the per-build token), therefore
+    they are never compared with each other.
+    """
+    if platform not in PLATFORM_LIBRARIES:
+        raise ValueError(f"unknown platform {platform!r}")
+    station_rel, analysis_rel = PLATFORM_LIBRARIES[platform]
+    station_abi, station_id = read_embedded_build_identity(install_dir / station_rel)
+    analysis_abi, analysis_id = read_embedded_build_identity(install_dir / analysis_rel)
+    if station_abi != analysis_abi:
+        raise ValueError(
+            f"{platform}: station ABI {station_abi} != analysis ABI {analysis_abi}; "
+            "a mixed SDK pair is not supported")
+    if station_id != analysis_id:
+        raise ValueError(
+            f"{platform}: station build identity {station_id!r} != analysis build identity "
+            f"{analysis_id!r}; both libraries must come from one build")
+    return {"abi": station_abi, "build_id": station_id}
 
 
 def file_hash(path):
@@ -381,6 +473,15 @@ def make_package(source_root, windows_install, linux_install, archive, windows_o
         ):
             require_file(linux_install / relative)
 
+    # Per-platform paired identity gate (read-only, before anything is staged): the station and
+    # analysis of one platform must come from one build. The platforms are never compared with
+    # each other. Missing, ambiguous, malformed or mixed identities all abort the packaging.
+    platform_identities = {"windows-x64": verify_platform_identity(windows_install, "windows-x64")}
+    if not windows_only:
+        platform_identities["linux-x86_64"] = verify_platform_identity(linux_install, "linux-x86_64")
+    for platform, identity in platform_identities.items():
+        print(f"platform_identity={platform}:abi{identity['abi']}:{identity['build_id']}")
+
     archive_name = f"IR-SDK-{version}-Windows" if windows_only else f"IR-SDK-{version}-Windows-Linux"
     temporary = tempfile.mkdtemp(prefix="IR-SDK-package-", dir=archive.parent)
     try:
@@ -415,6 +516,8 @@ def make_package(source_root, windows_install, linux_install, archive, windows_o
             "package_mode": "windows-only" if windows_only else "dual-platform",
             "platforms": ["windows-x64"] if windows_only else ["windows-x64", "linux-x86_64"],
             "common_install_content_verified_equal": None if windows_only else True,
+            "platform_build_identities": platform_identities,
+            "identity_gate": "per-platform abi+build-id equality (read-only byte scan, not a signature)",
             "hygiene_check_passed": True,
         }
         (stage / "manifest.json").write_text(

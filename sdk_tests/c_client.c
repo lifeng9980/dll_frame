@@ -611,6 +611,51 @@ int main(int argc, char **argv)
             station_version ? station_version : "(null)");
         return 1;
     }
+    /* Pure C access to the ABI/build identity handshake: one ABI number, one build identity. */
+    const uint32_t station_abi = IR_StationAbiVersion();
+    const uint32_t analysis_abi = IR_AnalysisAbiVersion();
+    const char *station_build = IR_StationBuildId();
+    const char *analysis_build = IR_AnalysisBuildId();
+    if (station_abi == 0 || station_abi != analysis_abi) {
+        fprintf(stderr, "ABI mismatch: station=%u analysis=%u\n",
+            (unsigned)station_abi, (unsigned)analysis_abi);
+        return 1;
+    }
+    if (!station_build || !analysis_build || station_build[0] == '\0'
+        || strcmp(station_build, analysis_build) != 0) {
+        fprintf(stderr, "Build identity mismatch: station=%s analysis=%s\n",
+            station_build ? station_build : "(null)",
+            analysis_build ? analysis_build : "(null)");
+        return 1;
+    }
+    if (strchr(station_build, '/') || strchr(station_build, '\\') || strchr(station_build, ':')) {
+        fprintf(stderr, "Build identity leaks a host path: %s\n", station_build);
+        return 1;
+    }
+    /* Same commit, different build configuration: the token must be part of the identity. */
+    if (argc > 2 && argv[2][0] != '\0') {
+        const size_t token_length = strlen(argv[2]);
+        const char *token = strstr(station_build, argv[2]);
+        const int bounded = token != NULL && token > station_build && token[-1] == '|'
+            && token[token_length] == '|';
+        if (!bounded) {
+            fprintf(stderr, "Build identity %s does not carry build config %s\n",
+                station_build, argv[2]);
+            return 1;
+        }
+    }
+    /* The identity is a purged build token set, never a host path. */
+    if (argc > 3 && argv[3][0] != '\0' && strstr(station_build, argv[3]) != NULL) {
+        fprintf(stderr, "Build identity leaks the source directory: %s\n", station_build);
+        return 1;
+    }
+    /* Handle ownership contract: an unknown handle changes nothing and is reported as such. */
+    const int32_t close_status = IR_CloseDevice(0, error, sizeof error);
+    if (close_status != IR_INVALID_HANDLE) {
+        fprintf(stderr, "IR_CloseDevice(unknown): expected %d, got %d\n",
+            IR_INVALID_HANDLE, close_status);
+        return 1;
+    }
     puts(station_version);
     return argc > 1 && strcmp(argv[1], station_version) != 0;
 }

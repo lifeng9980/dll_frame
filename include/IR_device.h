@@ -39,7 +39,24 @@ typedef struct IRBlackbodyReading {
 IR_STATION_API int32_t IR_OpenDevice(int32_t kind, const char *config_json_utf8, IRHandle *handle,
     char *err, int32_t err_bytes) IR_STATION_NOEXCEPT;
 
-/* 释放句柄。需要停止加热或修改设定温度时，由调用方先执行对应工位流程。 */
+/* 释放句柄。返回码是唯一判据（无需解析错误文本），且只有下列五种：
+ *   IR_BAD_ARGUMENT   ：调用参数本身不合法（err 为 NULL 且 err_bytes>0，或 err_bytes<0）。
+ *                       本次调用没有产生任何副作用：句柄仍有效、端点仍归该句柄所有，可修正参数后重试。
+ *   IR_OK             ：句柄已被本次调用消费，之后失效；端点已归还，设备已关闭。
+ *   IR_BUSY           ：句柄**未被消费**，仍有效；端点仍归该句柄所有。占用（流程预约或并发操作）
+ *                       解除后用**同一句柄**重试。
+ *   IR_INVALID_HANDLE ：该句柄对 SDK 无效（已消费、从未成功打开，或另一调用正在关闭它）。
+ *                       本次调用未做任何事。
+ *   IR_IO_ERROR       ：句柄**已被本次调用消费**，之后失效；端点已归还（可立即重新打开同一端点），
+ *                       但驱动报告关闭失败。错误文本形如
+ *                       "driver status <N>: <驱动诊断> (device handle was already released by
+ *                       IR_CloseDevice)"；驱动返回的任意状态（IR_BUSY/IR_INVALID_HANDLE/
+ *                       IR_BAD_ARGUMENT 等）一律归一为 IR_IO_ERROR，物理设备终态未知——调用方不得
+ *                       据此假定设备已断电或已释放。
+ * 关闭期间的端点仍归该句柄所有：teardown 完成前重新打开同一端点会得到 IR_BUSY，完成（不论
+ * 成功与否）后才可重新打开。本函数不会返回 IR_COMPUTATION_FAILED 等其它状态码。
+ * 需要停止加热或修改设定温度时，由调用方先执行对应工位流程。
+ */
 IR_STATION_API int32_t IR_CloseDevice(IRHandle handle, char *err, int32_t err_bytes) IR_STATION_NOEXCEPT;
 
 /* 写入目标温度，单位 °C。以控制器读回确认结果。

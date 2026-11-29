@@ -19,10 +19,21 @@ import ctypes as c
 import os
 from pathlib import Path
 
+# 64-bit pointer gate: evaluated before the first ctypes struct is defined, so a 32-bit
+# interpreter (or a harness simulating one) fails with this explicit error instead of a ctypes
+# layout error inside the struct declarations. Every layout below is derived for 64-bit pointers
+# (Windows x64 / LP64); a 32-bit interpreter would silently missize every struct.
+if c.sizeof(c.c_void_p) != 8:
+    raise RuntimeError(
+        f"irsdk requires 64-bit Python (pointer size={c.sizeof(c.c_void_p)} bytes)")
+
 # Binding/ABI gate identity: the binding refuses to run on a 32-bit interpreter and only
 # accepts the SDK ``major.minor`` it was written against.
 BINDING_VERSION = "1.8.0"
 EXPECTED_SDK_MAJOR_MINOR = "1.8"
+# Public C ABI layout version this binding mirrors. Deliberately independent of BINDING_VERSION:
+# the package version may change without an ABI break, and an ABI break must never reuse a number.
+EXPECTED_ABI_VERSION = 1
 
 D = c.c_double
 I = c.c_int32
@@ -701,12 +712,6 @@ def verify_struct_sizes():
         raise RuntimeError("IR SDK ctypes structs do not match the C ABI: " + "; ".join(mismatch))
     return sizes
 
-
-# Every layout below is derived for 64-bit pointers (Windows x64 / LP64); a 32-bit
-# interpreter would silently missize every struct, so fail loudly instead.
-if c.sizeof(c.c_void_p) != 8:
-    raise RuntimeError(
-        f"irsdk requires 64-bit Python (pointer size={c.sizeof(c.c_void_p)} bytes)")
 
 STRUCT_SIZES = verify_struct_sizes()
 

@@ -14,8 +14,9 @@ IR SDK 面向 Windows x64 与 Ubuntu 24.04 x86-64 使用同一份源码和公共
 | 入口 | 用法 | 说明 |
 |---|---|---|
 | C ABI | `include/IR_*.h` + `windows-x64/{bin,lib}`（或 `linux-x86_64/lib`） | 纯 C99/C11 头文件，零第三方运行库 |
+| ABI/构建身份 | `IR_StationAbiVersion` / `IR_AnalysisAbiVersion` / `IR_StationBuildId` / `IR_AnalysisBuildId` | ABI 号独立于软件版本；Build ID 形如 `abi<ABI>\|<提交>\|<配置>\|<编译器>\|<架构>\|<每构建摘要>`，双库来自同一次构建时相同，混装可在加载阶段拒绝 |
 | CMake 包 | `find_package(IRSDK CONFIG REQUIRED)` → `IRSDK::IR_station`、`IRSDK::IR_analysis` | 标准安装前缀走 `<prefix>/lib/cmake/IRSDK/`；解压包走 `<pkg_root>/cmake/IRSDKConfig.cmake`（`-DIRSDK_DIR=<pkg_root>/cmake`）。同时提供 `IRSDK_VERSION`、`IRSDK_ROOT_DIR`、`IRSDK_INCLUDE_DIR`、`IRSDK_PYTHON_BINDINGS_DIR` |
-| Python | `import irsdk`（`bindings/python/irsdk`） | 纯 `ctypes` 镜像：枚举与状态码常量、41 个公共结构体尺寸校验、57 个导出符号签名、`load_sdk`/`call_sdk`/`sdk_versions` |
+| Python | `import irsdk`（`bindings/python/irsdk`） | 纯 `ctypes` 镜像：枚举与状态码常量、41 个公共结构体尺寸校验、61 个导出符号签名、ABI/构建身份握手（`IR_*AbiVersion` / `IR_*BuildId`）、`load_sdk`/`call_sdk`/`sdk_versions` |
 | CLI | `windows-x64/bin/ir_run_recipe.exe`、`ir_capture_accept.exe` | 离线预检、配方执行、采帧拷机 |
 
 包内目录形状：`include/`、`windows-x64/bin`、`windows-x64/lib`、`linux-x86_64/lib`、`cmake/`、`bindings/python/`、`examples/`、`simulators/`、`docs/`、`third_party/`、`SDK.md`。`third_party/nlohmann_json` 仅供独立编译的 CLI 样例使用，不进入 SDK 双库的运行时依赖。

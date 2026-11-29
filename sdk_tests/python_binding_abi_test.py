@@ -9,7 +9,7 @@ Independent opinions are compared 1:1:
 
 It also parses the public C declarations from ``include/IR_{station,device,recipe,analysis}.h``
 and compares return type plus every parameter type 1:1 against the bound
-``fn.restype``/``fn.argtypes`` of all 57 exports, exercises the writable ``char *`` callback
+``fn.restype``/``fn.argtypes`` of all 61 exports, exercises the writable ``char *`` callback
 convention, the ``array_view`` guard, library-directory discovery (prefix, archive, and
 CMake ``…/cmake`` entries, with pair validation), the SDK ``major.minor`` / mixed-pair version
 gate, standalone ``load_station`` / ``load_analysis``, failed-load rollback, concurrent
@@ -206,7 +206,11 @@ def parse_public_declarations(include_dir, irsdk):
 def check_declarations(irsdk, include_dir, libraries):
     declarations = parse_public_declarations(include_dir, irsdk)
     all_exports = set(irsdk.STATION_EXPORTS) | set(irsdk.ANALYSIS_EXPORTS)
-    assert len(all_exports) == 57, len(all_exports)
+    # 37 station + 24 analysis exports: the version/ABI/build identity probes and
+    # IR_RequestStop are the only entries outside the error-buffer convention.
+    assert len(all_exports) == 61, len(all_exports)
+    assert len(irsdk.STATION_EXPORTS) == 37, len(irsdk.STATION_EXPORTS)
+    assert len(irsdk.ANALYSIS_EXPORTS) == 24, len(irsdk.ANALYSIS_EXPORTS)
     assert set(declarations) == all_exports, (
         f"header declaration set mismatch: missing={sorted(all_exports - set(declarations))} "
         f"unexpected={sorted(set(declarations) - all_exports)}")
@@ -226,8 +230,13 @@ def check_declarations(irsdk, include_dir, libraries):
                 f"{export}: parameter {index} ctypes type={actual} but header declares {declared}")
         assert declared_restype is not None or export == irsdk.STOP_EXPORT, (
             f"{export}: only IR_RequestStop may return void")
-    for name in irsdk.VERSION_PROBE_EXPORTS:
+    for name in (irsdk.VERSION_PROBE_EXPORTS + irsdk.ABI_PROBE_EXPORTS
+                 + irsdk.BUILD_ID_PROBE_EXPORTS):
         assert declarations[name][1] == [], f"{name} must take no parameters"
+    for name in irsdk.ABI_PROBE_EXPORTS:
+        assert declarations[name][0] is ctypes.c_uint32, f"{name} must return uint32_t"
+    for name in irsdk.BUILD_ID_PROBE_EXPORTS:
+        assert declarations[name][0] is ctypes.c_char_p, f"{name} must return const char *"
     assert declarations[irsdk.STOP_EXPORT][1] == [], f"{irsdk.STOP_EXPORT} must take no parameters"
     return declarations
 
@@ -244,8 +253,8 @@ def check_exports(irsdk, libraries, expected_version):
         assert hasattr(libraries.station, name), f"IR_station is missing export {name}"
     for name in irsdk.ANALYSIS_EXPORTS:
         assert hasattr(libraries.analysis, name), f"IR_analysis is missing export {name}"
-    assert len(irsdk.STATION_EXPORTS) == 35, len(irsdk.STATION_EXPORTS)
-    assert len(irsdk.ANALYSIS_EXPORTS) == 22, len(irsdk.ANALYSIS_EXPORTS)
+    assert len(irsdk.STATION_EXPORTS) == 37, len(irsdk.STATION_EXPORTS)
+    assert len(irsdk.ANALYSIS_EXPORTS) == 24, len(irsdk.ANALYSIS_EXPORTS)
 
     versions = irsdk.sdk_versions(libraries.library_dir)
     assert versions["error"] is None, versions
@@ -259,6 +268,11 @@ def check_exports(irsdk, libraries, expected_version):
         message = str(error)
         assert "IR_ROIMean" in message and "(1)" in message, message
         assert "[IR_NULL_POINTER]" in message, message
+        # Structured contract: the numeric status is a field, the class is still a RuntimeError.
+        assert isinstance(error, irsdk.SdkCallError), type(error)
+        assert error.status == error.code == irsdk.IR_NULL_POINTER == 1, error.status
+        assert error.function == "IR_ROIMean", error.function
+        assert "null" in error.text.lower() or error.text, error.text
     else:
         raise AssertionError("IR_ROIMean(NULL) must fail")
 
@@ -879,6 +893,10 @@ def check_failed_load_rollback(irsdk):
                                  lambda *a, **k: None), \
                     patch.object(loader, "_load_library", lambda *a, **k: MagicMock()), \
                     patch.object(loader, "_read_version", lambda *a, **k: "1.7.0"), \
+                    patch.object(loader, "_read_abi_version",
+                                 lambda *a, **k: irsdk.EXPECTED_ABI_VERSION), \
+                    patch.object(loader, "_read_build_id",
+                                 lambda *a, **k: _fake_build_id(irsdk)), \
                     patch.object(loader, "_unload_library", unloaded.append):
                 try:
                     load_call()
@@ -889,6 +907,242 @@ def check_failed_load_rollback(irsdk):
             assert key not in loader._DLL_DIR_HANDLES, \
                 f"a failed load leaked the DLL directory handle for {key}"
             assert len(unloaded) == expected_unloads, (len(unloaded), expected_unloads)
+
+
+def _fake_build_id(irsdk, *, abi=None, commit="deadbeefcafe", config="Test",
+                   compiler="GCC-13.3.0", arch="x86_64", token="0123456789abcdef"):
+    return f"abi{abi if abi is not None else irsdk.EXPECTED_ABI_VERSION}|{commit}|{config}|" \
+           f"{compiler}|{arch}|{token}"
+
+
+ANALYSIS_ONLY_PROBE = '''
+import sys
+from pathlib import Path
+
+bindings_dir, analysis_dir, expected_version = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, bindings_dir)
+import irsdk
+
+analysis = irsdk.load_analysis(analysis_dir)
+assert analysis.IR_AnalysisVersion().decode() == expected_version
+assert analysis.IR_AnalysisAbiVersion() == irsdk.EXPECTED_ABI_VERSION
+# The documented analysis-only contract must not require the station library to exist.
+station_name, _ = irsdk.loader._library_names()
+assert not (Path(analysis_dir) / station_name).exists()
+assert len(irsdk.ANALYSIS_EXPORTS) == 24
+print("analysis-only probe ok")
+'''
+
+ENTRY_ORDER_PROBE = '''
+import sys
+
+bindings_dir, library_dir, order = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, bindings_dir)
+import irsdk
+
+results = {}
+for step in order:
+    if step == "s":
+        results["s"] = irsdk.load_station(library_dir)
+    elif step == "a":
+        results["a"] = irsdk.load_analysis(library_dir)
+    else:
+        results["k"] = irsdk.load_sdk(library_dir)
+libraries = irsdk.load_sdk(library_dir)
+station = results.get("s") or libraries.station
+analysis = results.get("a") or libraries.analysis
+print("order", order, libraries.build_id, libraries.abi_version,
+      libraries.station_version, libraries.analysis_version,
+      station.IR_StationBuildId() == analysis.IR_AnalysisBuildId())
+'''
+
+def check_abi_build_identity(irsdk, libraries, expected_version):
+    """ABI/build handshake: one ABI number and one build identity per pair, process-wide."""
+    loader = irsdk.loader
+    expected_abi = irsdk.EXPECTED_ABI_VERSION
+    assert isinstance(expected_abi, int) and expected_abi > 0, expected_abi
+    # The ABI counter is independent of the package version.
+    assert expected_version != str(expected_abi), (expected_version, expected_abi)
+
+    station_abi = loader._read_abi_version(libraries.station, "IR_StationAbiVersion")
+    analysis_abi = loader._read_abi_version(libraries.analysis, "IR_AnalysisAbiVersion")
+    assert station_abi == analysis_abi == expected_abi, (station_abi, analysis_abi)
+    assert libraries.abi_version == expected_abi, libraries.abi_version
+
+    station_build = loader._read_build_id(libraries.station, "IR_StationBuildId")
+    analysis_build = loader._read_build_id(libraries.analysis, "IR_AnalysisBuildId")
+    assert station_build == analysis_build == libraries.build_id, (station_build, analysis_build)
+    assert station_build.startswith(f"abi{expected_abi}|"), station_build
+    for forbidden in ("/", "\\", ":", " "):
+        assert forbidden not in station_build, (forbidden, station_build)
+    assert ".." not in station_build, station_build
+    # abi|commit|config|compiler|arch|build-token
+    assert station_build.count("|") == 5, station_build
+
+    versions = irsdk.sdk_versions(libraries.library_dir)
+    assert versions["abi_version"] == expected_abi, versions
+    assert versions["build_id"] == station_build, versions
+
+    # Same version string, different ABI counter -> rejected.
+    for wrong in (expected_abi + 1, expected_abi - 1, 0):
+        try:
+            loader._validate_build_identity(wrong, _fake_build_id(irsdk, abi=max(wrong, 1)))
+        except RuntimeError as error:
+            assert "ABI" in str(error) or "abi" in str(error), error
+        else:
+            raise AssertionError(f"ABI {wrong} must be rejected")
+
+    # Pair gates: mismatched ABI, mismatched build identity, and identity whose abi token lies.
+    good = _fake_build_id(irsdk)
+    # Station reports a newer ABI than the analysis it was loaded with: a mixed pair.
+    try:
+        loader._validate_pair_identity(expected_abi + 1, expected_abi, good, good)
+    except RuntimeError as error:
+        assert "mixed SDK pair" in str(error), error
+    else:
+        raise AssertionError("a station/analysis ABI mismatch must be rejected")
+    try:
+        loader._validate_pair_identity(expected_abi, expected_abi, good,
+                                       _fake_build_id(irsdk, commit="0000c0ffee00"))
+    except RuntimeError as error:
+        assert "one build" in str(error), error
+    else:
+        raise AssertionError("mismatched build identities must be rejected")
+    # Same commit/config/compiler/arch at the same version, different per-build token: this is the
+    # "two real build trees" case a commit+config identity alone cannot tell apart.
+    try:
+        loader._validate_pair_identity(expected_abi, expected_abi, good,
+                                       _fake_build_id(irsdk, token="fedcba9876543210"))
+    except RuntimeError as error:
+        assert "one build" in str(error), error
+    else:
+        raise AssertionError("a different per-build token must be rejected as a mixed pair")
+    try:
+        loader._validate_build_identity(expected_abi, _fake_build_id(irsdk, abi=expected_abi + 1))
+    except RuntimeError as error:
+        assert "does not match" in str(error), error
+    else:
+        raise AssertionError("a build identity with a foreign abi token must be rejected")
+    # A path-carrying identity is rejected before it reaches any comparison.
+    for bad in ("abi1|D:\\repo|Debug|MSVC-19.52|x86_64|0123456789abcdef",
+                "abi1|/home/li/repo|Debug|GCC-13|x86_64|0123456789abcdef",
+                "abi1|repo|Debug|MSVC-19.52|x86_64|0123456789abcdef ",
+                "abi1|repo|Debug|MSVC-19.52|x86_64",
+                "abi1|repo|Debug|MSVC-19.52|x86_64|NOT-A-TOKEN"):
+        try:
+            loader._validate_build_identity(expected_abi, bad)
+        except RuntimeError as error:
+            assert "build identity" in str(error), error
+        else:
+            raise AssertionError(f"malformed build identity {bad!r} must be rejected")
+
+    # One build per process: the first accepted identity wins.
+    with patch.object(loader, "_PROCESS_BUILD_ID", None):
+        loader._claim_process_build(good)
+        assert loader._claim_process_build(good) == good
+        try:
+            loader._claim_process_build(_fake_build_id(irsdk, token="fedcba9876543210"))
+        except RuntimeError as error:
+            assert "restart the process" in str(error), error
+        else:
+            raise AssertionError("a second SDK build in one process must be rejected")
+    # The real process build was already claimed by the loads above.
+    assert loader._PROCESS_BUILD_ID == station_build, loader._PROCESS_BUILD_ID
+
+
+def check_entry_point_contracts(irsdk, library_dir, bindings_dir, expected_version):
+    """One transaction, three public entry points, identical identity, order independent."""
+    loader = irsdk.loader
+    station = irsdk.load_station(library_dir)
+    analysis = irsdk.load_analysis(library_dir)
+    libraries = irsdk.load_sdk(library_dir)
+
+    assert station.IR_StationVersion().decode() == expected_version
+    assert analysis.IR_AnalysisVersion().decode() == expected_version
+    assert libraries.station_version == libraries.analysis_version == expected_version
+    # Return semantics: the single-library entry points return bound handles, load_sdk a pair.
+    assert hasattr(station, "IR_OpenDevice") and hasattr(analysis, "IR_ROIMean")
+    assert libraries.station is not None and libraries.analysis is not None
+
+    # All three observe the same build identity and ABI.
+    build_id = libraries.build_id
+    assert station.IR_StationBuildId().decode() == build_id
+    assert analysis.IR_AnalysisBuildId().decode() == build_id
+    assert station.IR_StationAbiVersion() == analysis.IR_AnalysisAbiVersion() == \
+        libraries.abi_version
+
+    # Every ABI export (37 station + 24 analysis = 61) is bound on the returned handles.
+    assert len(irsdk.STATION_EXPORTS) == 37 and len(irsdk.ANALYSIS_EXPORTS) == 24
+    missing_station = [name for name in irsdk.STATION_EXPORTS if name not in station.__dict__]
+    missing_analysis = [name for name in irsdk.ANALYSIS_EXPORTS if name not in analysis.__dict__]
+    assert not missing_station, missing_station
+    assert not missing_analysis, missing_analysis
+
+    # load_sdk is cached per directory; the single-library entry points intentionally are not.
+    assert irsdk.load_sdk(library_dir) is libraries
+    assert irsdk.load_station(library_dir) is not station
+
+    # Analysis-only contract in a directory that has no station library at all.
+    with tempfile.TemporaryDirectory(prefix="irsdk-analysis-only-") as temporary:
+        analysis_dir = _make_pair(Path(temporary) / "sdk", station=False, analysis=True)
+        analysis_name = _library_files()[1]
+        shutil.copy2(Path(library_dir) / analysis_name, analysis_dir / analysis_name)
+        with _Environment():
+            probe = subprocess.run(
+                [sys.executable, "-B", "-c", ANALYSIS_ONLY_PROBE, str(bindings_dir),
+                 str(analysis_dir), expected_version],
+                capture_output=True, text=True, check=False)
+        assert probe.returncode == 0, (probe.stdout, probe.stderr)
+        assert "analysis-only probe ok" in probe.stdout, probe.stdout
+
+    # Every call order reaches the same build through the same transaction.
+    seen = {}
+    for order in ("sak", "ska", "ask", "aks", "ksa", "kas"):
+        with _Environment():
+            probe = subprocess.run(
+                [sys.executable, "-B", "-c", ENTRY_ORDER_PROBE, str(bindings_dir),
+                 str(library_dir), order],
+                capture_output=True, text=True, check=False)
+        assert probe.returncode == 0, (order, probe.stdout, probe.stderr)
+        fields = probe.stdout.split()
+        assert fields[0] == "order" and fields[1] == order, fields
+        assert fields[2] == build_id, (order, fields[2], build_id)
+        assert fields[3] == str(libraries.abi_version), (order, fields)
+        assert fields[-1] == "True", (order, fields)
+
+
+def check_rollback_releases_only_own_resources(irsdk, library_dir, expected_version):
+    """A failed load keeps the committed directory handle and the earlier modules usable."""
+    loader = irsdk.loader
+    committed = irsdk.load_analysis(library_dir)
+    key = str(irsdk.resolve_sdk_library_dir(library_dir, library="both"))
+    handle_before = loader._DLL_DIR_HANDLES.get(key)
+    released = []
+    real_unload = loader._unload_library
+
+    def record_unload(library):
+        released.append(library)
+        real_unload(library)
+
+    with patch.object(loader, "_read_version", lambda *a, **k: "1.7.0"), \
+            patch.object(loader, "_unload_library", record_unload):
+        try:
+            irsdk.load_station(library_dir)
+        except RuntimeError as error:
+            assert "1.7.0" in str(error) or "incompatible" in str(error), error
+        else:
+            raise AssertionError("a failed version gate must raise RuntimeError")
+
+    # Only this attempt's two native handles were released.
+    assert len(released) == 2, len(released)
+    assert not loader._IN_PROGRESS_DIRS, loader._IN_PROGRESS_DIRS
+    assert key in loader._COMMITTED_DIRS
+    if hasattr(os, "add_dll_directory"):
+        assert loader._DLL_DIR_HANDLES.get(key) is handle_before, \
+            "a failed load must not release a directory handle committed earlier"
+    # The earlier load's module is still loaded and callable.
+    assert committed.IR_AnalysisVersion().decode() == expected_version
+    assert committed.IR_AnalysisBuildId().decode() == irsdk.load_sdk(library_dir).build_id
 
 
 def check_32bit_rejection(bindings_dir):
@@ -1008,6 +1262,10 @@ def main():
     check_binding_identity(irsdk, args.expected_version)
     check_version_gate(irsdk, args.expected_version)
     check_standalone_loaders(irsdk, args.library_dir.resolve(), args.expected_version)
+    check_entry_point_contracts(irsdk, args.library_dir.resolve(), args.bindings_dir.resolve(),
+                                args.expected_version)
+    check_rollback_releases_only_own_resources(irsdk, args.library_dir.resolve(),
+                                              args.expected_version)
     check_resident_module_gate(irsdk, args.library_dir.resolve())
     check_unique_resident_fail_closed(irsdk, args.library_dir.resolve())
     check_posix_pair_identity_gate(irsdk)
@@ -1021,6 +1279,7 @@ def main():
     check_32bit_rejection(args.bindings_dir.resolve())
     check_concurrent_loads(irsdk, args.library_dir.resolve(), args.expected_version)
     libraries = irsdk.load_sdk(args.library_dir.resolve())
+    check_abi_build_identity(irsdk, libraries, args.expected_version)
     declarations = check_declarations(irsdk, include_dir, libraries)
     check_exports(irsdk, libraries, args.expected_version)
     smoke_calls(irsdk, libraries, args.examples_dir.resolve())

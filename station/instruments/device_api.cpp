@@ -5,7 +5,9 @@
 #include "drivers.h"
 #include "utf8_path.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <initializer_list>
 #include <map>
@@ -43,6 +45,10 @@ using namespace ir::api;
 
 struct Session {
     std::vector<std::string> endpointKeys;
+    // Set under devicesMutex before the handle is torn down. The record stays in ``devices`` (and
+    // keeps its endpoint keys) until the teardown finished, so a concurrent open still sees the
+    // endpoint as owned and every other call on the handle is rejected as IR_INVALID_HANDLE.
+    bool closing{false};
     std::mutex mutex;
     std::unique_ptr<Doc058Blackbody> blackbody;
     std::unique_ptr<PowerSupply> power;
@@ -392,7 +398,8 @@ std::vector<std::string> resolveEndpointKeys(Endpoint &endpoint, std::chrono::mi
 auto findDevice(IRHandle handle)
 {
     const auto pos = devices.find(handle);
-    require(pos != devices.end(), IR_INVALID_HANDLE, "Unknown device handle");
+    require(pos != devices.end() && !pos->second->closing, IR_INVALID_HANDLE,
+            "Unknown device handle");
     return pos;
 }
 
@@ -603,60 +610,141 @@ noexcept{
     });
 }
 
-extern "C" int32_t IR_CloseDevice(IRHandle handle, char *err, int32_t bytes)
-noexcept{
-    return guarded(err, bytes, [&] {
-        std::shared_ptr<Session> device;
-        std::unique_ptr<Doc058Blackbody> closingBlackbody;
-        std::unique_ptr<PowerSupply> closingPower;
-        std::unique_ptr<GwsStenOven> closingOven;
-        std::unique_ptr<Dmm6500> closingDmm;
-        std::unique_ptr<DetectorSerial> closingDetector;
-        std::unique_ptr<CoolerModbus> closingCooler;
-        std::unique_lock<std::mutex> deviceLock;
-        std::vector<std::string> endpointKeys;
-        {
-            std::lock_guard registryLock(devicesMutex);
-            const auto pos = findDevice(handle);
-            device = pos->second;
-            require(device->workflowOwner == std::thread::id{}, IR_BUSY, "Instrument is in use");
-            deviceLock = std::unique_lock<std::mutex>(device->mutex, std::try_to_lock);
-            require(deviceLock.owns_lock(), IR_BUSY, "Instrument operation is active");
-            endpointKeys = device->endpointKeys;
-            openingEndpoints.insert(endpointKeys.begin(), endpointKeys.end());
-            closingBlackbody = std::move(device->blackbody);
-            closingPower = std::move(device->power);
-            closingOven = std::move(device->oven);
-            closingDmm = std::move(device->dmm);
-            closingDetector = std::move(device->detector);
-            closingCooler = std::move(device->cooler);
-            devices.erase(pos);
-        }
-        closingBlackbody.reset();
-        try {
-            if (closingPower) closingPower->close();
-            closingPower.reset();
-            closingOven.reset();
-            closingDmm.reset();
-            closingDetector.reset();
-            closingCooler.reset();
-        } catch (...) {
-            closingPower.reset();
-            closingOven.reset();
-            closingDmm.reset();
-            closingDetector.reset();
-            closingCooler.reset();
-            deviceLock.unlock();
-            std::lock_guard registryLock(devicesMutex);
-            for (const auto &endpoint : endpointKeys) openingEndpoints.erase(endpoint);
-            throw;
-        }
-        deviceLock.unlock();
-        {
-            std::lock_guard registryLock(devicesMutex);
-            for (const auto &endpoint : endpointKeys) openingEndpoints.erase(endpoint);
-        }
-    });
+namespace
+{
+/** Writes an error text and returns the status: used only before the handle is consumed. */
+int32_t rejectClose(char *err, int32_t bytes, int32_t status, const char *text) noexcept
+{
+    copyText(err, bytes, text);
+    return status;
+}
+
+/** No-throw teardown that always destroys every moved-out driver before returning.
+ *
+ * Only the explicit ``power->close()`` can report a failure; the destructors are noexcept (see the
+ * note at the resets), so every object is released regardless of that failure and the caller can
+ * erase the registry entry only after nothing owned by the session is still alive. The first
+ * failure is recorded with the driver's numeric status; no allocation happens on this path.
+ */
+int32_t closeDrivers(std::unique_ptr<Doc058Blackbody> &blackbody,
+                     std::unique_ptr<PowerSupply> &power,
+                     std::unique_ptr<GwsStenOven> &oven,
+                     std::unique_ptr<Dmm6500> &dmm,
+                     std::unique_ptr<DetectorSerial> &detector,
+                     std::unique_ptr<CoolerModbus> &cooler,
+                     char *driverText, size_t driverTextBytes) noexcept
+{
+    int32_t status = IR_OK;
+    char message[192]{};
+    const auto record = [&](bool hasStatus, int32_t code, const char *what) noexcept {
+        if (status != IR_OK) return; // keep the first failure
+        status = IR_IO_ERROR;
+        if (hasStatus && what != nullptr)
+            std::snprintf(message, sizeof message, "driver status %d: %s", static_cast<int>(code),
+                          what);
+        else if (hasStatus)
+            std::snprintf(message, sizeof message, "driver status %d", static_cast<int>(code));
+        else
+            std::snprintf(message, sizeof message, "%s",
+                          what != nullptr ? what : "driver close failed");
+    };
+    try
+    {
+        if (power) power->close();
+    }
+    catch (const Error &error)
+    {
+        record(true, error.code, error.what());
+    }
+    catch (...)
+    {
+        record(false, 0, "unknown error while closing the power driver");
+    }
+    // unique_ptr::reset() is noexcept: a throwing driver destructor terminates instead of being
+    // caught here, so every driver destructor must stay noexcept (they all close best-effort and
+    // swallow transport errors). Only the explicit close() below can report a failure.
+    power.reset();
+    oven.reset();
+    dmm.reset();
+    detector.reset();
+    cooler.reset();
+    blackbody.reset();
+    copyText(driverText, static_cast<int32_t>(driverTextBytes), message);
+    return status;
+}
+
+} // namespace
+
+/* Ownership contract (see IR_device.h): this function never returns IR_COMPUTATION_FAILED.
+ * Everything before the session is marked closing is failure-atomic (no allocation, no registry
+ * mutation), so a rejected call leaves the handle and its endpoint untouched. Everything after is
+ * one cleanup write: the registry entry is erased exactly once and the only possible statuses are
+ * IR_OK and IR_IO_ERROR (any driver close status, including IR_BUSY/IR_INVALID_HANDLE/
+ * IR_BAD_ARGUMENT, is normalised to IR_IO_ERROR with the original text kept in ``err``). */
+extern "C" int32_t IR_CloseDevice(IRHandle handle, char *err, int32_t bytes) noexcept
+{
+    // Same argument gate as guarded(): an invalid error buffer is rejected with no side effect.
+    if (bytes < 0 || (bytes > 0 && !err))
+        return IR_BAD_ARGUMENT;
+    copyText(err, bytes, "");
+
+    std::shared_ptr<Session> device;
+    std::unique_ptr<Doc058Blackbody> closingBlackbody;
+    std::unique_ptr<PowerSupply> closingPower;
+    std::unique_ptr<GwsStenOven> closingOven;
+    std::unique_ptr<Dmm6500> closingDmm;
+    std::unique_ptr<DetectorSerial> closingDetector;
+    std::unique_ptr<CoolerModbus> closingCooler;
+    std::unique_lock<std::mutex> deviceLock;
+    std::map<IRHandle, std::shared_ptr<Session>>::iterator pos;
+    {
+        std::lock_guard registryLock(devicesMutex);
+        pos = devices.find(handle);
+        if (pos == devices.end())
+            return rejectClose(err, bytes, IR_INVALID_HANDLE, "Unknown device handle");
+        device = pos->second;
+        if (device->closing)
+            return rejectClose(err, bytes, IR_INVALID_HANDLE,
+                               "Device handle is being closed by another call");
+        if (device->workflowOwner != std::thread::id{})
+            return rejectClose(err, bytes, IR_BUSY, "Instrument is in use");
+        deviceLock = std::unique_lock<std::mutex>(device->mutex, std::try_to_lock);
+        if (!deviceLock.owns_lock())
+            return rejectClose(err, bytes, IR_BUSY, "Instrument operation is active");
+        // No allocation and no endpoint bookkeeping: the record keeps the endpoint reserved.
+        device->closing = true;
+        closingBlackbody = std::move(device->blackbody);
+        closingPower = std::move(device->power);
+        closingOven = std::move(device->oven);
+        closingDmm = std::move(device->dmm);
+        closingDetector = std::move(device->detector);
+        closingCooler = std::move(device->cooler);
+    }
+
+    char driverText[256]{};
+    const int32_t status = closeDrivers(closingBlackbody, closingPower, closingOven, closingDmm,
+                                        closingDetector, closingCooler, driverText,
+                                        sizeof driverText);
+    deviceLock.unlock();
+#ifndef NDEBUG
+    // Structural invariant: every moved-out driver is destroyed inside closeDrivers(), so no
+    // session-owned object can outlive the registry entry (and thus the endpoint claim).
+    assert(closingBlackbody == nullptr && closingPower == nullptr && closingOven == nullptr &&
+           closingDmm == nullptr && closingDetector == nullptr && closingCooler == nullptr);
+#endif
+    {
+        std::lock_guard registryLock(devicesMutex);
+        devices.erase(pos); // single cleanup write; the handle and its endpoint die together
+    }
+    if (status != IR_OK)
+    {
+        char text[512]{};
+        std::snprintf(text, sizeof text,
+                      "%s (device handle was already released by IR_CloseDevice)",
+                      driverText[0] ? driverText : "driver close failed");
+        copyText(err, bytes, text);
+    }
+    return status;
 }
 
 extern "C" int32_t IR_SetBlackbody(IRHandle handle, double target, double *readback, char *err, int32_t bytes)

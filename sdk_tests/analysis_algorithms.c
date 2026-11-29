@@ -57,6 +57,10 @@ int main(void)
         fprintf(stderr, "IR_AnalysisVersion returned empty string\n");
         return 1;
     }
+    if (IR_AnalysisAbiVersion() == 0 || !IR_AnalysisBuildId() || IR_AnalysisBuildId()[0] == '\0') {
+        fprintf(stderr, "IR_AnalysisAbiVersion/BuildId returned no identity\n");
+        return 1;
+    }
 
     char err[512] = {0};
 

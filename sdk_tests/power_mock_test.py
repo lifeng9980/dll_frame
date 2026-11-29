@@ -23,7 +23,11 @@ SIMULATOR_DIR = Path(__file__).resolve().parents[1] / "simulators"
 sys.path.insert(0, str(SIMULATOR_DIR))
 from ir_sim_devices import It6332a, Udp6730  # noqa: E402
 
+IR_OK = 0
+IR_BAD_ARGUMENT = 2
+IR_INVALID_HANDLE = 5
 IR_IO_ERROR = 6
+IR_TIMEOUT = 7
 IR_BUSY = 9
 
 # Child-process probe: a fresh interpreter has an empty driver cache, so the *relative*
@@ -381,8 +385,27 @@ def main():
 
         check(sdk.IR_SetPowerOutput(handle, 1, 0, c.byref(reading), error, len(error)))
         assert reading.output_enabled == 0 and reading.measured_v == 0.0
+
+        # IR_BUSY means "not consumed": a close that races an active operation reports IR_BUSY and
+        # leaves both the handle and its endpoint ownership intact; the same handle then closes.
+        busy_close_statuses = []
+        busy_open_statuses = []
+
+        def try_close_and_reopen():
+            busy_close_statuses.append(sdk.IR_CloseDevice(handle, error, len(error)))
+            other = c.c_uint64()
+            busy_open_statuses.append(sdk.IR_OpenDevice(4, config, c.byref(other), error, len(error)))
+            if other.value:
+                sdk.IR_CloseDevice(other, error, len(error))
+
+        command_hook = (b"MEAS:CURR?", try_close_and_reopen)
+        check(sdk.IR_ReadPower(handle, 1, c.byref(reading), error, len(error)))
+        assert busy_close_statuses == [IR_BUSY], busy_close_statuses
+        assert busy_open_statuses == [IR_BUSY], busy_open_statuses  # endpoint still owned by the handle
+        check(sdk.IR_ReadPower(handle, 1, c.byref(reading), error, len(error)))  # handle still valid
         check(sdk.IR_CloseDevice(handle, error, len(error)))
         handle.value = 0
+        assert sdk.IR_CloseDevice(handle, error, len(error)) == IR_INVALID_HANDLE, error.value
 
         # Verify that a reply arriving after the startup deadline is rejected,
         # without using this intentionally delayed connection for later checks.
@@ -683,22 +706,107 @@ def test_udp6730_and_external_power(sdk, root, base_station, base_recipe, power_
             bad_cfg = {"driver_path": str(power_driver), "driver_id": "mock_power", "driver_config": {"invalid": True}}
             assert sdk.IR_OpenDevice(10, json.dumps(bad_cfg).encode(), c.byref(ext_h), err, len(err)) == 2
 
-            good_cfg = {"driver_path": str(power_driver), "driver_id": "mock_power", "driver_config": {"fail_close": True}}
-            assert sdk.IR_OpenDevice(10, json.dumps(good_cfg).encode(), c.byref(ext_h), err, len(err)) == 0, err.value
+            # 4a. IR_CloseDevice ownership contract (offline fault injection). The status alone
+            #     decides "retained" (IR_BUSY / IR_BAD_ARGUMENT argument rejection) versus
+            #     "consumed" (IR_OK / IR_IO_ERROR); see include/IR_device.h.
+            def open_ext(driver_config):
+                cfg = {"driver_path": str(power_driver), "driver_id": "mock_power",
+                       "driver_config": driver_config}
+                assert sdk.IR_OpenDevice(10, json.dumps(cfg).encode(), c.byref(ext_h),
+                                         err, len(err)) == 0, err.value
+
+            # Success: consumed, repeated close reports IR_INVALID_HANDLE.
+            open_ext({"ok": True})
             er = Reading()
             assert sdk.IR_ReadPower(ext_h, 1, c.byref(er), err, len(err)) == 0, err.value
-            assert er.output_enabled == 0
             assert sdk.IR_SetPowerOutput(ext_h, 1, 1, c.byref(er), err, len(err)) == 0, err.value
             assert er.output_enabled == 1 and abs(er.measured_v - 12.0) < 0.01
             assert sdk.IR_SetPowerChannel(ext_h, 1, 10.0, 1.0, c.byref(er), err, len(err)) == 10  # IR_UNSUPPORTED
-            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == 6  # IR_IO_ERROR propagated from mockClose
-            # Endpoint must be released despite failed close, allowing immediate re-open
-            assert sdk.IR_OpenDevice(10, json.dumps(good_cfg).encode(), c.byref(ext_h), err, len(err)) == 0, err.value
+            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_OK, err.value
+            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_INVALID_HANDLE, err.value
+            assert sdk.IR_ReadPower(ext_h, 1, c.byref(er), err, len(err)) == IR_INVALID_HANDLE, err.value
+
+            # Argument rejection must not touch a valid handle: fix the call and retry it.
+            open_ext({"ok": True})
+            assert sdk.IR_CloseDevice(ext_h, None, 1) == IR_BAD_ARGUMENT
+            assert sdk.IR_CloseDevice(ext_h, err, -1) == IR_BAD_ARGUMENT
+            assert sdk.IR_ReadPower(ext_h, 1, c.byref(er), err, len(err)) == 0, err.value
+            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_OK, err.value
+            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_INVALID_HANDLE, err.value
+
+            # Driver close failure and every injected driver status (busy / invalid handle / bad
+            # argument / timeout) are normalised to IR_IO_ERROR; the handle is consumed anyway and
+            # the endpoint is released, so the same endpoint re-opens immediately.
+            for injected, label in ((None, "default"), (9, "busy"), (5, "invalid-handle"),
+                                    (2, "bad-argument"), (7, "timeout")):
+                driver_config = {"fail_close": True} if injected is None else {"fail_close_status": injected}
+                open_ext(driver_config)
+                assert sdk.IR_ReadPower(ext_h, 1, c.byref(er), err, len(err)) == 0, err.value
+                assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_IO_ERROR, (label, err.value)
+                assert b"already released" in err.value, (label, err.value)
+                # The error text carries the driver's numeric status, matching the documented
+                # "driver status <N>" promise even though the driver's own text may omit it.
+                if injected is not None:
+                    assert f"driver status {injected}".encode() in err.value, (label, err.value)
+                assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_INVALID_HANDLE, (label, err.value)
+                reopened = c.c_uint64()
+                assert sdk.IR_OpenDevice(10, json.dumps(
+                    {"driver_path": str(power_driver), "driver_id": "mock_power",
+                     "driver_config": driver_config}).encode(),
+                    c.byref(reopened), err, len(err)) == 0, (label, err.value)
+                assert sdk.IR_CloseDevice(reopened, err, len(err)) == IR_IO_ERROR, (label, err.value)
+
+            # Out-of-contract status values are rejected at configuration time.
+            bad_status_cfg = {"driver_path": str(power_driver), "driver_id": "mock_power",
+                              "driver_config": {"fail_close_status": 99}}
+            assert sdk.IR_OpenDevice(10, json.dumps(bad_status_cfg).encode(), c.byref(ext_h),
+                                     err, len(err)) == IR_BAD_ARGUMENT, err.value
+
+            # While the teardown runs the endpoint stays owned: re-open reports IR_BUSY and a
+            # second close reports IR_INVALID_HANDLE; both are resolved when the close returns.
+            slow_cfg = {"driver_path": str(power_driver), "driver_id": "mock_power",
+                        "driver_config": {"fail_close": True, "close_delay_ms": 400}}
+            assert sdk.IR_OpenDevice(10, json.dumps(slow_cfg).encode(), c.byref(ext_h),
+                                     err, len(err)) == 0, err.value
+            close_statuses = []
+
+            def slow_close():
+                local_error = c.create_string_buffer(1024)
+                close_statuses.append(sdk.IR_CloseDevice(ext_h, local_error, len(local_error)))
+
+            closer = threading.Thread(target=slow_close)
+            closer.start()
+            time.sleep(0.1)
+            during_open = c.c_uint64()
+            during_open_status = sdk.IR_OpenDevice(10, json.dumps(slow_cfg).encode(),
+                                                   c.byref(during_open), err, len(err))
+            during_close = sdk.IR_CloseDevice(ext_h, err, len(err))
+            closer.join(5)
+            assert not closer.is_alive(), "slow close did not finish"
+            assert during_open_status == IR_BUSY, (during_open_status, err.value)
+            assert during_open.value == 0
+            assert during_close == IR_INVALID_HANDLE, (during_close, err.value)
+            assert close_statuses == [IR_IO_ERROR], close_statuses
+            after_open = c.c_uint64()
+            assert sdk.IR_OpenDevice(10, json.dumps(slow_cfg).encode(), c.byref(after_open),
+                                     err, len(err)) == 0, err.value
+            assert sdk.IR_CloseDevice(after_open, err, len(err)) == IR_IO_ERROR, err.value
+
+            # A failure after the endpoint claim (driver open fails inside the session) must roll
+            # the claim back: the identical configuration can be opened immediately afterwards.
+            once_cfg = {"driver_path": str(power_driver), "driver_id": "mock_power",
+                        "driver_config": {"fail_open_once": True}}
+            assert sdk.IR_OpenDevice(10, json.dumps(once_cfg).encode(), c.byref(ext_h),
+                                     err, len(err)) == IR_IO_ERROR, err.value
+            assert ext_h.value == 0
+            assert sdk.IR_OpenDevice(10, json.dumps(once_cfg).encode(), c.byref(ext_h),
+                                     err, len(err)) == 0, err.value
+            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == IR_OK, err.value
+
             good_cfg2 = {"driver_path": str(power_driver), "driver_id": "mock_power", "driver_config": {"ok": True}}
             ext_station = dict(base_station, devices={"ext": {"kind": "external-power", "connection": good_cfg2}})
             ext_set = dict(base_recipe, steps=[{"id": "s", "type": "power_set", "device": "ext", "channel": 1, "voltage_v": 5.0, "current_limit_a": 1.0}])
             assert sdk.IR_CheckRecipeJson(json.dumps(ext_station).encode(), json.dumps(ext_set).encode(), err, len(err)) == 10
-            assert sdk.IR_CloseDevice(ext_h, err, len(err)) == 6
 
             # 4b. Host readback gates: mismatched output state, out-of-contract flag, non-finite values
             def open_external(driver_config):

@@ -270,6 +270,8 @@ function Assert-ExportSet([string]$Dll, [string[]]$Expected) {
 
 Assert-ExportSet $StationDll @(
     "IR_CheckRecipeJson",
+    "IR_StationAbiVersion",
+    "IR_StationBuildId",
     "IR_CloseDevice",
     "IR_CloseFrames",
     "IR_FlushFrames",
@@ -306,6 +308,8 @@ Assert-ExportSet $StationDll @(
     "IR_WaitPowerCurrentStable"
 )
 Assert-ExportSet $AnalysisDll @(
+    "IR_AnalysisAbiVersion",
+    "IR_AnalysisBuildId",
     "IR_AnalysisVersion",
     "IR_ApplyAffineMapF64",
     "IR_BuildTwoPointNucF64",
@@ -430,6 +434,25 @@ Assert-True ($checkedManifestFiles -gt 0 -and $checkedManifestFiles -eq $actualE
 Assert-True (Test-Path (Join-Path $PkgRoot "include\IR_types.h")) "Missing include\IR_types.h in extracted package"
 Assert-True (Test-Path (Join-Path $PkgRoot "include\IR_plugin_abi.h")) "Missing include\IR_plugin_abi.h in extracted package"
 Assert-True (Test-Path (Join-Path $PkgRoot "include\IR_plugin_cxx.hpp")) "Missing include\IR_plugin_cxx.hpp in extracted package"
+# Shipped headers must expose the ABI/build identity handshake ...
+$StationHeader = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "include\IR_station.h"), $Utf8NoBom)
+$AnalysisHeader = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "include\IR_analysis.h"), $Utf8NoBom)
+Assert-True ($StationHeader -match 'IR_StationAbiVersion' -and $StationHeader -match 'IR_StationBuildId') `
+    "packaged IR_station.h is missing the ABI/build identity declarations"
+Assert-True ($AnalysisHeader -match 'IR_AnalysisAbiVersion' -and $AnalysisHeader -match 'IR_AnalysisBuildId') `
+    "packaged IR_analysis.h is missing the ABI/build identity declarations"
+# ... and the shipped documentation/binding must describe the same export set (37 + 24 = 61).
+$ClientDocName = ([string][char]0x5BA2 + [char]0x6237 + [char]0x63A5 + [char]0x5165 + `
+                  [char]0x8BF4 + [char]0x660E + ".md")
+$SdkDoc = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "SDK.md"), $Utf8NoBom)
+$ClientDoc = [System.IO.File]::ReadAllText((Join-Path $PkgRoot (Join-Path "docs" $ClientDocName)), $Utf8NoBom)
+$PkgLoader = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "bindings\python\irsdk\loader.py"), $Utf8NoBom)
+foreach ($doc in @(@{ Name = "SDK.md"; Text = $SdkDoc }, @{ Name = "docs/$ClientDocName"; Text = $ClientDoc })) {
+    Assert-True ($doc.Text -match '61') "packaged $($doc.Name) must document the 61-export ABI"
+    Assert-True ($doc.Text -notmatch '57 个导出|57 exports|57 exported') "packaged $($doc.Name) still documents the old 57-export ABI"
+}
+Assert-True ($PkgLoader -match '61 exported functions' -and $PkgLoader -notmatch '57 exported functions') `
+    "packaged loader.py still describes the old 57-export ABI"
 Write-Host "  Extracted and verified $checkedManifestFiles files under: $PkgRoot"
 
 Write-Step "9. Building and running standalone C/C++ client examples from extracted package"
@@ -559,7 +582,10 @@ $BindingSmoke = "import ctypes, sys; sys.path.insert(0, sys.argv[1]); import irs
     "libs = irsdk.load_sdk(); " + `
     "assert libs.station_version == sys.argv[2] == libs.analysis_version, (libs.station_version, libs.analysis_version); " + `
     "assert len(sizes) == 41, len(sizes); " + `
-    "assert len(irsdk.STATION_EXPORTS) == 35 and len(irsdk.ANALYSIS_EXPORTS) == 22; " + `
+    "assert len(irsdk.STATION_EXPORTS) == 37 and len(irsdk.ANALYSIS_EXPORTS) == 24; " + `
+    "assert libs.abi_version == libs.station.IR_StationAbiVersion() == libs.analysis.IR_AnalysisAbiVersion(); " + `
+    "assert libs.build_id == libs.station.IR_StationBuildId().decode() == libs.analysis.IR_AnalysisBuildId().decode(); " + `
+    "assert '/' not in libs.build_id and '\\' not in libs.build_id and ':' not in libs.build_id; " + `
     "pixels = (ctypes.c_uint16 * 4)(1, 2, 3, 4); " + `
     "view = irsdk.array_view(pixels, irsdk.IR_TYPE_U16, 2, 2); " + `
     "mean = ctypes.c_double(); " + `
@@ -570,6 +596,69 @@ $bindingRes = Invoke-External -FilePath $pythonPath -WorkingDirectory $PkgRoot `
     -Environment @{ IR_SDK_LIB_DIR = ""; IR_SDK_BIN_DIR = ""; IRSDK_DIR = ""; IR_SDK_ROOT = "" } `
     -Arguments @("-B", "-c", $BindingSmoke, (Join-Path $PkgRoot "bindings\python"), $SdkVersion)
 Write-Host "  Packaged irsdk binding smoke: $($bindingRes.StdOut.Trim())"
+
+Write-Step "10b. Verifying the per-build identity across two real builds"
+$ProbeScript = Join-Path $RepoRoot "sdk_tests\build_identity_pair_probe.py"
+$BindingsDir = Join-Path $PkgRoot "bindings\python"
+$MainBin = Join-Path $BuildDir "bin"
+$mainIdentity = (Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot `
+    -Arguments @("-B", $ProbeScript, "identity", $MainBin, "both", $BindingsDir)).StdOut.Trim()
+$ProbeBuild = Join-Path $WorkRoot "identity-probe-build"
+Invoke-External -FilePath $cmakePath -WorkingDirectory $RepoRoot `
+    -Arguments @("--preset", "windows-release", "-B", $ProbeBuild,
+                 "-DPython3_EXECUTABLE=$pythonPath") | Out-Null
+Invoke-External -FilePath $cmakePath -WorkingDirectory $RepoRoot `
+    -Arguments @("--build", $ProbeBuild, "--target", "IR_analysis") | Out-Null
+$ProbeBin = Join-Path $ProbeBuild "bin"
+$probeIdentity = (Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot `
+    -Arguments @("-B", $ProbeScript, "identity", $ProbeBin, "analysis", $BindingsDir)).StdOut.Trim()
+$main = $mainIdentity | ConvertFrom-Json
+$probe = $probeIdentity | ConvertFrom-Json
+Assert-True ($main.station_build -eq $main.analysis_build) `
+    "the shipped pair must report one build identity: $($main.station_build) vs $($main.analysis_build)"
+Assert-True ($main.station_version -eq $probe.version) "identity probe version mismatch"
+Assert-True ($main.station_abi -eq $probe.abi) "identity probe ABI mismatch"
+$mainPrefix = (($main.station_build -split '\|')[0..4]) -join '|'
+$probePrefix = (($probe.build -split '\|')[0..4]) -join '|'
+Assert-True ($mainPrefix -eq $probePrefix) `
+    "the two builds must agree on abi/commit/config/compiler/arch: '$mainPrefix' vs '$probePrefix'"
+Assert-True ($main.station_build -ne $probe.build) `
+    "two independent builds must not share one build identity: '$($main.station_build)'"
+# Control: the unmodified pair from the shipped build still loads in a fresh process.
+$null = Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot `
+    -Arguments @("-B", $ProbeScript, "identity", $MainBin, "both", $BindingsDir)
+# Mixed pair: station from the shipped build + analysis from the probe build.
+$MixDir = Join-Path $WorkRoot "identity-probe-mixed"
+New-Item -ItemType Directory -Path $MixDir -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $MainBin "IR_station.dll") -Destination $MixDir -Force
+Copy-Item -LiteralPath (Join-Path $ProbeBin "IR_analysis.dll") -Destination $MixDir -Force
+$mixedRes = (Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot `
+    -Arguments @("-B", $ProbeScript, "mixed", $MixDir, $BindingsDir)).StdOut
+Assert-True ($mixedRes -match 'rejected=build-identity') `
+    "a mixed pair composed from two builds was not rejected on the build identity: $mixedRes"
+Write-Host "  Two real builds kept distinct identities; mixed pair rejected (station $($main.station_build) vs analysis $($probe.build))."
+
+Write-Step "10c. Verifying the package gate rejects a mixed-build pair"
+# Real second build (from step 10b) swapped into a copy of the install prefix: same version, ABI,
+# configuration and compiler, different per-build identity - the packaging gate must fail closed
+# before it stages anything, and must not touch the accepted package.
+$GateInstall = Join-Path $WorkRoot "identity-gate-mixed-install"
+New-Item -ItemType Directory -Path $GateInstall -Force | Out-Null
+Copy-Item -Path (Join-Path $InstallDir "*") -Destination $GateInstall -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $ProbeBin "IR_analysis.dll") `
+    -Destination (Join-Path $GateInstall "bin\IR_analysis.dll") -Force
+$GateOut = Join-Path $WorkRoot "identity-gate-mixed.zip"
+$gateRes = Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot -AllowedExitCodes @(0, 1) `
+    -Arguments @("-X", "utf8", "-B", (Join-Path $RepoRoot "tools\package_sdk.py"), "--windows-only",
+                 "--windows-install", $GateInstall, "--output", $GateOut)
+Assert-True ($gateRes.ExitCode -ne 0) "a mixed-build pair must be rejected by the package gate"
+$gateText = $gateRes.StdOut + $gateRes.StdErr
+Assert-True ($gateText -match "one build") "missing mixed-build diagnostic: $gateText"
+Assert-True (-not (Test-Path $GateOut)) "a rejected package must not create an archive"
+Assert-True ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $actualSha) `
+    "the rejected attempt modified the accepted package"
+Assert-True (Test-Path $ShaPath) "the rejected attempt removed the package SHA sidecar"
+Write-Host "  Mixed-build pair rejected; accepted package and sidecar unchanged."
 
 Write-Step "11. Checking optional C# sample (dotnet)"
 $dotnetCandidates = New-Object System.Collections.Generic.List[string]

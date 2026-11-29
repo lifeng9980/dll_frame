@@ -22,15 +22,18 @@
 namespace {
 
 constexpr int32_t VisaSuccess = 0;
+// VI_SUCCESS_SYNC (VPP-4.3): the operation completed synchronously. Such a completion still queues
+// the I/O completion event, so the host must keep waiting on it instead of returning early.
+constexpr int32_t VisaSuccessSync = 0x3fff009b;
 constexpr int32_t VisaTimeout = -1073807339;    // VI_ERROR_TMO
 constexpr int32_t VisaUnsupported = -1073807331; // VI_ERROR_NSUP_ATTR / VI_ERROR_INV_OBJECT
 constexpr uint32_t TimeoutAttribute = 0x3fff001a;
 constexpr uint32_t StatusAttribute = 0x3fff4025;
 constexpr uint32_t CountAttribute64 = 0x3fff4028;
 constexpr uint32_t IoCompletionEventType = 0x3fff2009;
-// VISA object handles: 1 = default resource manager, 2 = device session, >= 0x100 = event context.
+// VISA object handles: 1 = default resource manager, >= 2 = device sessions (never reused),
+// >= 0x100 = event context.
 constexpr uint32_t ManagerSession = 1;
-constexpr uint32_t DeviceSession = 2;
 constexpr uint32_t FirstEventHandle = 0x100;
 
 /** Field order of ir_mock_visa_get_stats(); sdk_tests/visa_link_test.cpp mirrors it. */
@@ -53,12 +56,23 @@ enum MockStat : uint32_t {
     StatMaxWaitTimeout,      // largest timeout requested from viWaitOnEvent (25 ms slice cap)
     StatCloseWithPendingJob, // device sessions closed while an async job was still pending
     StatInvalidTerminate,    // viTerminate calls with a foreign session, mode or job id
+    StatStaleEventsDropped,  // late completion events never delivered to the next transfer
     MockStatCount
+};
+
+/** Injected faults for ir_mock_visa_set_faults(); mirrors MockFault in sdk_tests/visa_link_test.cpp. */
+enum MockFault : uint32_t {
+    FaultFailTerminate = 1u << 0,     // viTerminate reports failure and leaves the job pending
+    FaultFailCloseDevice = 1u << 1,   // viClose(device) reports failure and keeps the session open
+    FaultSyncWrite = 1u << 2,         // viWriteAsync completes synchronously, job and event still set
+    FaultSyncWriteNullJob = 1u << 3,  // synchronous viWriteAsync with VI_NULL job, event still queued
+    FaultLateEventAfterClose = 1u << 4 // a closed session leaves a late completion event behind
 };
 
 struct MockState {
     // stallWaits < 0 never completes; otherwise the first stallWaits viWaitOnEvent calls time out.
     int32_t stallWaits{0};
+    uint32_t faults{0};
     int32_t waitCount{0};
     int32_t eventCount{0};
     uint32_t nextJob{0};
@@ -67,7 +81,12 @@ struct MockState {
     unsigned char *pendingBuffer{nullptr};
     uint32_t pendingSize{0};
     uint64_t completedCount{0};
+    uint32_t nextSession{1};
     uint32_t deviceSession{0};
+    // Session ids are never reused, so a stale completion event can be told apart from the
+    // session that is currently open (the runtime only delivers events to their own session).
+    uint32_t staleSession{0};
+    bool staleReady{false};
     std::string reply{"IR,MOCK,1.0\n"};
     std::string lastWrite;
     int32_t stats[MockStatCount]{1, 0}; // [StatApiVersion] = 1
@@ -114,6 +133,23 @@ extern "C" __declspec(dllexport) void WINAPI ir_mock_visa_reset(int32_t stallWai
     gState.stallWaits = stallWaits;
 }
 
+extern "C" __declspec(dllexport) void WINAPI ir_mock_visa_set_faults(uint32_t faults) noexcept
+{
+    gState.faults = faults;
+}
+
+/** Changes only the stall count, so one scenario can keep its counters and pending stale event. */
+extern "C" __declspec(dllexport) void WINAPI ir_mock_visa_set_stall(int32_t stallWaits) noexcept
+{
+    gState.stallWaits = stallWaits;
+}
+
+extern "C" __declspec(dllexport) void WINAPI ir_mock_visa_set_reply(const char *text,
+                                                                  int32_t bytes) noexcept
+{
+    gState.reply.assign(text ? text : "", bytes > 0 ? static_cast<size_t>(bytes) : 0);
+}
+
 extern "C" __declspec(dllexport) int32_t WINAPI ir_mock_visa_copy_last_write(char *out,
                                                                             int32_t bytes) noexcept
 {
@@ -138,8 +174,8 @@ extern "C" __declspec(dllexport) int32_t WINAPI viOpen(uint32_t session, const c
 {
     ++stat(StatOpen);
     if (!outSession || session != ManagerSession) return VisaUnsupported;
-    gState.deviceSession = DeviceSession;
-    *outSession = DeviceSession;
+    gState.deviceSession = ++gState.nextSession;
+    *outSession = gState.deviceSession;
     return VisaSuccess;
 }
 
@@ -170,8 +206,13 @@ extern "C" __declspec(dllexport) int32_t WINAPI viWriteAsync(uint32_t session, u
         gState.lastWrite.clear();
     }
     startJob(1, buffer, size);
+    if (gState.faults & FaultSyncWriteNullJob) {
+        // Some runtimes report a synchronous completion without a job id but still queue the event.
+        *outJob = 0;
+        return VisaSuccessSync;
+    }
     *outJob = gState.pendingJob;
-    return VisaSuccess;
+    return (gState.faults & FaultSyncWrite) ? VisaSuccessSync : VisaSuccess;
 }
 
 extern "C" __declspec(dllexport) int32_t WINAPI viReadAsync(uint32_t session, unsigned char *buffer,
@@ -191,6 +232,12 @@ extern "C" __declspec(dllexport) int32_t WINAPI viWaitOnEvent(uint32_t session, 
     ++stat(StatWaitOnEvent);
     if (static_cast<int32_t>(timeout) > stat(StatMaxWaitTimeout))
         stat(StatMaxWaitTimeout) = static_cast<int32_t>(timeout);
+    if (gState.staleReady) {
+        // The event belongs to a session that has already been closed; the runtime only delivers
+        // events to the session that enabled them, so a later transfer never sees it.
+        gState.staleReady = false;
+        ++stat(StatStaleEventsDropped);
+    }
     if (session != gState.deviceSession || eventType != IoCompletionEventType) return VisaUnsupported;
     const bool stall = gState.stallWaits < 0 || ++gState.waitCount <= gState.stallWaits;
     if (stall || gState.pendingJob == 0) return VisaTimeout;
@@ -237,6 +284,7 @@ extern "C" __declspec(dllexport) int32_t WINAPI viTerminate(uint32_t session, ui
         ++stat(StatInvalidTerminate);
         return VisaUnsupported;
     }
+    if (gState.faults & FaultFailTerminate) return VisaUnsupported; // injected: job stays pending
     clearJob();
     return VisaSuccess;
 }
@@ -246,9 +294,16 @@ extern "C" __declspec(dllexport) int32_t WINAPI viClose(uint32_t object) noexcep
     ++stat(StatClose);
     if (object == ManagerSession) {
         ++stat(StatCloseManager);
-    } else if (object == DeviceSession) {
+    } else if (object != 0 && object == gState.deviceSession) {
         ++stat(StatCloseDevice);
-        if (gState.pendingJob != 0) ++stat(StatCloseWithPendingJob);
+        if (gState.pendingJob != 0) {
+            ++stat(StatCloseWithPendingJob);
+            if (gState.faults & FaultLateEventAfterClose) {
+                gState.staleSession = object;
+                gState.staleReady = true;
+            }
+        }
+        if (gState.faults & FaultFailCloseDevice) return VisaUnsupported; // injected: session stays open
         gState.deviceSession = 0;
     } else if (object >= FirstEventHandle) {
         ++stat(StatCloseEvent);

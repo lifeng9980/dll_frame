@@ -1,10 +1,14 @@
 #include "IR_power_driver_abi.h"
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -19,6 +23,9 @@ namespace {
 struct MockPowerSession {
     bool enabled{false};
     bool failClose{false};
+    // Injected close status when failClose is set: 0 keeps the historical IR_IO_ERROR.
+    int32_t failCloseStatus{0};
+    int32_t closeDelayMs{0};
     bool useControlIpc{false};
     // Opt-in readback corruptions used by the power_mock_test.py regression gates.
     bool mismatchOutput{false};
@@ -187,6 +194,12 @@ bool parseBoolField(const char *json, const char *key, bool &outVal) noexcept
     return false;
 }
 
+// Fails exactly one subsequent open(); used to prove that a failure after the endpoint claim is
+// rolled back instead of leaving the endpoint occupied. The config is parsed by both
+// ``validate_config`` and ``open``, so the arming latch keeps the second parse from re-arming it.
+std::atomic<int> gFailOpenOnce{0};
+std::atomic<bool> gFailOpenArmed{false};
+
 int32_t parseMockConfig(const char *configJson, MockPowerSession &cfg, char *err, int32_t errBytes) noexcept
 {
     if (!configJson || !*configJson || std::strstr(configJson, "invalid") != nullptr) {
@@ -205,10 +218,34 @@ int32_t parseMockConfig(const char *configJson, MockPowerSession &cfg, char *err
 
     cfg.failClose = std::strstr(configJson, "\"fail_close\":true") != nullptr ||
                     std::strstr(configJson, "\"fail_close\": true") != nullptr;
+    const char *failCloseStatusVal = nullptr;
+    if (findJsonField(configJson, "fail_close_status", &failCloseStatusVal)) {
+        int64_t failCloseStatus = 0;
+        if (!parseStrictIntField(failCloseStatusVal, failCloseStatus) ||
+            failCloseStatus < 1 || failCloseStatus > 12) {
+            writeErr(err, errBytes, "mock_power fail_close_status must be an IRStatus in [1, 12]");
+            return IR_BAD_ARGUMENT;
+        }
+        cfg.failClose = true;
+        cfg.failCloseStatus = static_cast<int32_t>(failCloseStatus);
+    }
+    const char *closeDelayVal = nullptr;
+    if (findJsonField(configJson, "close_delay_ms", &closeDelayVal)) {
+        int64_t closeDelay = 0;
+        if (!parseStrictIntField(closeDelayVal, closeDelay) || closeDelay < 0 || closeDelay > 5000) {
+            writeErr(err, errBytes, "mock_power close_delay_ms must be an integer in [0, 5000]");
+            return IR_BAD_ARGUMENT;
+        }
+        cfg.closeDelayMs = static_cast<int32_t>(closeDelay);
+    }
     // Opt-in readback corruption flags; absent means a well-behaved driver.
     (void)parseBoolField(configJson, "mismatch_output", cfg.mismatchOutput);
     (void)parseBoolField(configJson, "bad_output_flag", cfg.badOutputFlag);
     (void)parseBoolField(configJson, "nan_reading", cfg.nanReading);
+    bool failOpenOnce = false;
+    if (parseBoolField(configJson, "fail_open_once", failOpenOnce) && failOpenOnce &&
+        !gFailOpenArmed.exchange(true))
+        gFailOpenOnce.store(1);
 
     const char *nanFieldVal = nullptr;
     if (findJsonField(configJson, "nan_field", &nanFieldVal)) {
@@ -387,6 +424,11 @@ int32_t mockOpen(const char *configJson, IRPowerDriverHandle *outHandle,
         delete s;
         return cfgRc;
     }
+    if (gFailOpenOnce.exchange(0) > 0) {
+        delete s;
+        writeErr(err, errBytes, "mock_power simulated open failure (after endpoint claim)");
+        return IR_IO_ERROR;
+    }
 
     if (s->useControlIpc) {
 #ifdef _WIN32
@@ -508,10 +550,18 @@ int32_t mockClose(IRPowerDriverHandle handle, char *err, int32_t errBytes) noexc
     if (!handle) return IR_INVALID_HANDLE;
     auto *s = static_cast<MockPowerSession *>(handle);
     const bool shouldFail = s->failClose;
+    const int32_t injected = s->failCloseStatus;
+    const int32_t delayMs = s->closeDelayMs;
     delete s;
+    if (delayMs > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
     if (shouldFail) {
-        writeErr(err, errBytes, "mock_power simulated close failure");
-        return IR_IO_ERROR;
+        const int32_t status = injected != 0 ? injected : IR_IO_ERROR;
+        char message[96]{};
+        std::snprintf(message, sizeof(message), "mock_power simulated close failure (status %d)",
+                      static_cast<int>(status));
+        writeErr(err, errBytes, message);
+        return status;
     }
     return IR_OK;
 }

@@ -21,6 +21,11 @@ extern "C" {
 #endif
 /* 版本字符串为 UTF-8，由库持有，库卸载前有效。 */
 IR_STATION_API const char *IR_StationVersion(void) IR_STATION_NOEXCEPT;
+/* 公共 C ABI 布局版本：与软件版本独立，同一构建内两库一致；不兼容的 ABI 变更必须递增。 */
+IR_STATION_API uint32_t IR_StationAbiVersion(void) IR_STATION_NOEXCEPT;
+/* 同一构建身份（ABI、源提交、构建配置、编译器、架构），UTF-8，由库持有，库卸载前有效；
+ * 双库来自同一次构建时该字符串相同，可用于拒绝混装。 */
+IR_STATION_API const char *IR_StationBuildId(void) IR_STATION_NOEXCEPT;
 
 typedef enum IRBackend {
     IR_DIRECTSHOW = 1, /* Windows DirectShow device name, e.g. FX3. */

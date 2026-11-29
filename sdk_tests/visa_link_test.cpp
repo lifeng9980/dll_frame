@@ -6,7 +6,10 @@
  *
  * Covered: (a) async write/read through viWaitOnEvent timeout polling, (b) procedure cancellation
  * interrupting the 25 ms wait slice with IR_CANCELLED, (c) the viTerminate + viClose teardown of
- * pending async I/O, (d) the plain deadline path and (e) a missing runtime.
+ * pending async I/O, (d) the plain deadline path, (e) a missing runtime, (f) VI_SUCCESS_SYNC
+ * completions that still deliver the completion event, (g) injected viTerminate/viClose failures
+ * with the resulting buffer quarantine, and (h) that the shipped IR_station.dll never contains the
+ * test-only runtime seam (production keeps the System32-only lookup).
  */
 #include "api_common.h"
 #include "asio_link.h"
@@ -17,9 +20,11 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -56,7 +61,17 @@ enum MockStat : uint32_t {
     StatMaxWaitTimeout,
     StatCloseWithPendingJob,
     StatInvalidTerminate,
+    StatStaleEventsDropped,
     MockStatCount
+};
+
+/** Mirrors the injected-fault flags exported by sdk_tests/mock_visa_runtime.cpp. */
+enum MockFault : uint32_t {
+    FaultFailTerminate = 1u << 0,
+    FaultFailCloseDevice = 1u << 1,
+    FaultSyncWrite = 1u << 2,
+    FaultSyncWriteNullJob = 1u << 3,
+    FaultLateEventAfterClose = 1u << 4
 };
 
 using MockStats = std::array<int32_t, static_cast<std::size_t>(MockStatCount)>;
@@ -70,6 +85,9 @@ public:
         reset_ = function<void (*)(int32_t)>("ir_mock_visa_reset");
         getStats_ = function<int32_t (*)(int32_t *, uint32_t)>("ir_mock_visa_get_stats");
         copyLastWrite_ = function<int32_t (*)(char *, int32_t)>("ir_mock_visa_copy_last_write");
+        setFaults_ = function<void (*)(uint32_t)>("ir_mock_visa_set_faults");
+        setReply_ = function<void (*)(const char *, int32_t)>("ir_mock_visa_set_reply");
+        setStall_ = function<void (*)(int32_t)>("ir_mock_visa_set_stall");
     }
 
     ~MockVisa()
@@ -80,9 +98,18 @@ public:
     MockVisa(const MockVisa &) = delete;
     MockVisa &operator=(const MockVisa &) = delete;
 
-    bool valid() const { return reset_ && getStats_ && copyLastWrite_; }
+    bool valid() const { return reset_ && getStats_ && copyLastWrite_ && setFaults_ && setReply_ && setStall_; }
 
     void reset(int32_t stallWaits) const { reset_(stallWaits); }
+
+    void setFaults(uint32_t faults) const { setFaults_(faults); }
+
+    void setStall(int32_t stallWaits) const { setStall_(stallWaits); }
+
+    void setReply(const std::string &reply) const
+    {
+        setReply_(reply.data(), static_cast<int32_t>(reply.size()));
+    }
 
     /** Counter snapshot; an export/field mismatch leaves it zeroed so the apiVersion gate trips. */
     MockStats stats() const
@@ -114,6 +141,9 @@ private:
     void (*reset_)(int32_t){};
     int32_t (*getStats_)(int32_t *, uint32_t){};
     int32_t (*copyLastWrite_)(char *, int32_t){};
+    void (*setFaults_)(uint32_t){};
+    void (*setReply_)(const char *, int32_t){};
+    void (*setStall_)(int32_t){};
 };
 
 const MockVisa *gMock = nullptr;
@@ -156,15 +186,19 @@ std::filesystem::path mockRuntimePath(int argc, char **argv)
 }
 
 /** Runs one open/action cycle and reports the SDK status instead of throwing. */
+std::string gLastError;
+
 int32_t runLink(const std::function<void(ir::transport::ScpiLink &, ir::transport::Deadline)> &action,
                 std::chrono::milliseconds budget)
 {
+    gLastError.clear();
     try {
         const auto deadline = after(budget);
         auto link = ir::transport::openVisaLink("USB0::MOCK::INSTR", deadline);
         action(*link, deadline);
         return IR_OK;
     } catch (const ir::api::Error &error) {
+        gLastError = error.what();
         return error.code;
     }
 }
@@ -249,6 +283,236 @@ void testDeadlineTimeout(const MockVisa &mock)
     CHECK(stats[StatCloseWithPendingJob] == 0);
 }
 
+void testSyncCompletionStillDeliversEvent(const MockVisa &mock)
+{
+    // VI_SUCCESS_SYNC completes the write synchronously, but the runtime still queues the I/O
+    // completion event, so the host must consume it exactly like an asynchronous completion
+    // (VPP-4.3). Returning early here would leak the event into the next transfer.
+    mock.reset(0);
+    mock.setFaults(FaultSyncWrite);
+    const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll(Command, deadline);
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    }, std::chrono::seconds(2));
+
+    CHECK(status == IR_OK);
+    CHECK(mock.lastWrite() == Command);
+    const auto stats = mock.stats();
+    CHECK(stats[StatWriteAsync] == 1 && stats[StatReadAsync] == 1);
+    CHECK(stats[StatGetAttribute] == 4); // status + count for the write event and for the read event
+    CHECK(stats[StatCloseEvent] == 2);
+    CHECK(stats[StatPendingJobs] == 0);
+    CHECK(stats[StatTerminate] == 0 && stats[StatInvalidTerminate] == 0);
+}
+
+void testSyncCompletionWithoutJobId(const MockVisa &mock)
+{
+    // Robustness injection, not a VPP-4.3 requirement: some runtimes may report a synchronous
+    // completion with VI_NULL as the job id while still queuing the completion event. The event is
+    // the contract here, so the transfer succeeds without ever calling viTerminate; this case is
+    // recorded as defensive coverage rather than a vendor behaviour claim.
+    mock.reset(0);
+    mock.setFaults(FaultSyncWriteNullJob);
+    const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll(Command, deadline);
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    }, std::chrono::seconds(2));
+
+    CHECK(status == IR_OK);
+    const auto stats = mock.stats();
+    CHECK(stats[StatGetAttribute] == 4);
+    CHECK(stats[StatCloseEvent] == 2);
+    CHECK(stats[StatTerminate] == 0 && stats[StatInvalidTerminate] == 0);
+}
+
+void testTerminateFailureReliesOnSessionClose(const MockVisa &mock)
+{
+    // viTerminate fails but viClose(session) succeeds: closing the session aborts its pending I/O
+    // (VPP-4.3), so the cancellation status is preserved and the link-owned buffers stay reusable.
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate);
+    gMock = &mock;
+    gCancelAfterWaits = 3;
+    int32_t status = IR_OK;
+    {
+        const ir::transport::CancellationScope scope(nullptr, cancelAfterWaitLoop);
+        status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+            link.readDelimited('\n', deadline);
+        }, std::chrono::seconds(5));
+    }
+    gMock = nullptr;
+
+    CHECK(status == IR_CANCELLED);
+    const auto stats = mock.stats();
+    CHECK(stats[StatTerminate] == 1);
+    CHECK(stats[StatCloseDevice] == 1);
+    CHECK(stats[StatCloseWithPendingJob] == 1); // closed while the job was still pending
+    CHECK(stats[StatPendingJobs] == 0);
+    CHECK(stats[StatCloseManager] == 1);
+    CHECK(stats[StatInvalidTerminate] == 0);
+}
+
+void testUnprovableTeardownQuarantines(const MockVisa &mock)
+{
+    // viTerminate and viClose both fail: nothing proves the pending read stopped referencing the
+    // transfer buffer. The link must fail closed with a hard I/O error and keep the session, the
+    // module and the buffers alive instead of releasing memory the runtime may still write to.
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
+    const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.readDelimited('\n', deadline);
+    }, std::chrono::milliseconds(150));
+
+    CHECK(status == IR_IO_ERROR);
+    CHECK(gLastError.find("quarantined") != std::string::npos);
+    const auto stats = mock.stats();
+    CHECK(stats[StatTerminate] == 1);
+    CHECK(stats[StatCloseDevice] == 1);
+    CHECK(stats[StatCloseWithPendingJob] == 1);
+    CHECK(stats[StatPendingJobs] == 1);  // nothing was torn down, so the job is still open
+    CHECK(stats[StatCloseManager] == 0); // the quarantine keeps the manager session as well
+    CHECK(stats[StatInvalidTerminate] == 0);
+}
+
+void testQuarantinedLinkRefusesFurtherUse(const MockVisa &mock)
+{
+    // After an unprovable teardown the link must reject every further operation instead of
+    // reusing session state the runtime may still own.
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
+    auto link = ir::transport::openVisaLink("USB0::MOCK::INSTR", after(std::chrono::milliseconds(150)));
+    int32_t first = IR_OK;
+    try {
+        (void)link->readDelimited('\n', after(std::chrono::milliseconds(150)));
+    } catch (const ir::api::Error &error) {
+        first = error.code;
+    }
+    CHECK(first == IR_IO_ERROR);
+    const int32_t writesAfterFailure = mock.stats()[StatWriteAsync];
+    const int32_t readsAfterFailure = mock.stats()[StatReadAsync];
+
+    // Every entry point on the same quarantined link fails closed without a new runtime call.
+    int32_t second = IR_OK;
+    std::string secondText;
+    try {
+        (void)link->readDelimited('\n', after(std::chrono::seconds(1)));
+    } catch (const ir::api::Error &error) {
+        second = error.code;
+        secondText = error.what();
+    }
+    CHECK(second == IR_IO_ERROR);
+    CHECK(secondText.find("quarantined") != std::string::npos);
+
+    int32_t third = IR_OK;
+    std::string thirdText;
+    try {
+        link->writeAll(Command, after(std::chrono::seconds(1)));
+    } catch (const ir::api::Error &error) {
+        third = error.code;
+        thirdText = error.what();
+    }
+    CHECK(third == IR_IO_ERROR);
+    CHECK(thirdText.find("quarantined") != std::string::npos);
+    const auto stats = mock.stats();
+    CHECK(stats[StatReadAsync] == readsAfterFailure);
+    CHECK(stats[StatWriteAsync] == writesAfterFailure); // nothing reached the runtime again
+}
+
+void testClosedSessionRefusesReuse(const MockVisa &mock)
+{
+    // A cancelled transfer that closes its session successfully leaves the link unusable: the closed
+    // session must be rejected before any further runtime call instead of being reused.
+    mock.reset(-1);
+    mock.setFaults(0);
+    auto link = ir::transport::openVisaLink("USB0::MOCK::INSTR", after(std::chrono::seconds(2)));
+    gMock = &mock;
+    gCancelAfterWaits = 3;
+    int32_t cancelled = IR_OK;
+    {
+        const ir::transport::CancellationScope scope(nullptr, cancelAfterWaitLoop);
+        try {
+            (void)link->readDelimited('\n', after(std::chrono::seconds(5)));
+        } catch (const ir::api::Error &error) {
+            cancelled = error.code;
+        }
+    }
+    gMock = nullptr;
+    CHECK(cancelled == IR_CANCELLED);
+    const int32_t readsAfterCancel = mock.stats()[StatReadAsync];
+
+    int32_t reused = IR_OK;
+    std::string reusedText;
+    try {
+        (void)link->readDelimited('\n', after(std::chrono::seconds(1)));
+    } catch (const ir::api::Error &error) {
+        reused = error.code;
+        reusedText = error.what();
+    }
+    CHECK(reused == IR_IO_ERROR);
+    CHECK(reusedText.find("session is closed") != std::string::npos);
+    CHECK(mock.stats()[StatReadAsync] == readsAfterCancel);
+}
+
+void testStaleEventNotDeliveredToNextTransfer(const MockVisa &mock)
+{
+    // A closed session may leave a late completion event behind. It must never contribute its
+    // status/count to the next transfer: the runtime filters events by session and the SDK opens a
+    // fresh session for every link.
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate | FaultLateEventAfterClose);
+    gMock = &mock;
+    gCancelAfterWaits = 3;
+    int32_t cancelled = IR_OK;
+    {
+        const ir::transport::CancellationScope scope(nullptr, cancelAfterWaitLoop);
+        cancelled = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+            link.readDelimited('\n', deadline);
+        }, std::chrono::seconds(5));
+    }
+    gMock = nullptr;
+
+    CHECK(cancelled == IR_CANCELLED);
+    CHECK(mock.stats()[StatStaleEventsDropped] == 0);
+
+    const int32_t terminatesBefore = mock.stats()[StatTerminate];
+    mock.setFaults(0);
+    mock.setStall(0);
+    const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    }, std::chrono::seconds(2));
+    CHECK(status == IR_OK);
+    const auto stats = mock.stats();
+    CHECK(stats[StatStaleEventsDropped] == 1); // the late event existed and was never consumed
+    CHECK(stats[StatGetAttribute] == 2);       // exactly one completion: this transfer's own
+    CHECK(stats[StatTerminate] == terminatesBefore); // the success path never aborts a job
+}
+
+void testShortTransfer(const MockVisa &mock)
+{
+    // Short commands and one-character replies must round-trip exactly through the synchronous
+    // write path, and a reply without the delimiter is still accepted (USB INSTR end-of-message).
+    mock.reset(0);
+    mock.setFaults(FaultSyncWrite);
+    mock.setReply("K\n");
+    const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll("*IDN?\n", deadline);
+        CHECK(link.readDelimited('\n', deadline) == "K\n");
+    }, std::chrono::seconds(1));
+    CHECK(status == IR_OK);
+    CHECK(mock.lastWrite() == "*IDN?\n");
+    auto stats = mock.stats();
+    CHECK(stats[StatGetAttribute] == 4);
+    CHECK(stats[StatCloseEvent] == 2);
+    CHECK(stats[StatPendingJobs] == 0);
+
+    mock.reset(0);
+    mock.setReply("K");
+    const auto noDelimiter = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        CHECK(link.readDelimited('\n', deadline) == "K");
+    }, std::chrono::seconds(1));
+    CHECK(noDelimiter == IR_OK);
+}
+
 void testMissingRuntime()
 {
     ir::transport::setVisaRuntimePathForTest("");
@@ -259,6 +523,44 @@ void testMissingRuntime()
         status = error.code;
     }
     CHECK(status == IR_UNSUPPORTED);
+}
+
+std::string readBinary(const std::filesystem::path &path)
+{
+    std::ifstream stream(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+bool containsBytes(const std::string &haystack, std::string_view needle)
+{
+    return !needle.empty() && haystack.find(needle) != std::string::npos;
+}
+
+std::string utf16le(const wchar_t *text)
+{
+    std::string bytes;
+    for (const wchar_t *cursor = text; *cursor != 0; ++cursor) {
+        const auto unit = static_cast<uint32_t>(*cursor);
+        bytes.push_back(static_cast<char>(unit & 0xff));
+        bytes.push_back(static_cast<char>((unit >> 8) & 0xff));
+    }
+    return bytes;
+}
+
+/** The seam is compile-time only; this proves the shipped library never carries it. */
+void testShippedLibraryHasNoTestSeam(const std::filesystem::path &stationDll)
+{
+    wchar_t self[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+    CHECK(length > 0 && length < std::size(self));
+    // Positive control: this executable is compiled with IR_VISA_TEST_OVERRIDE.
+    CHECK(containsBytes(readBinary(self), "IR_VISA_TEST_OVERRIDE:test-seam"));
+
+    const auto stationBytes = readBinary(stationDll);
+    CHECK(!stationBytes.empty());
+    CHECK(!containsBytes(stationBytes, "IR_VISA_TEST_OVERRIDE"));
+    // Production keeps the System32-only lookup, so the wide literal must still be in the DLL.
+    CHECK(containsBytes(stationBytes, utf16le(L"visa64.dll")));
 }
 }
 
@@ -282,7 +584,21 @@ int main(int argc, char **argv)
     testAsyncCompletion(mock);
     testCancellation(mock);
     testDeadlineTimeout(mock);
+    testSyncCompletionStillDeliversEvent(mock);
+    testSyncCompletionWithoutJobId(mock);
+    testTerminateFailureReliesOnSessionClose(mock);
+    testUnprovableTeardownQuarantines(mock);
+    testQuarantinedLinkRefusesFurtherUse(mock);
+    testClosedSessionRefusesReuse(mock);
+    testStaleEventNotDeliveredToNextTransfer(mock);
+    testShortTransfer(mock);
     testMissingRuntime();
+    // Second argument: the shipped IR_station.dll that must not contain the test-only seam.
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: visa_link_test <mock-visa.dll> <IR_station.dll>\n");
+        return 2;
+    }
+    testShippedLibraryHasNoTestSeam(anchoredPath(std::filesystem::path(argv[2])));
 
     if (gFailures != 0) {
         std::fprintf(stderr, "%d VISA link check(s) failed\n", gFailures);

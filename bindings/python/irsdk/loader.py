@@ -2,7 +2,11 @@
 
 This module complements :mod:`irsdk.abi` (structs/enums/callbacks) with:
 
-* the exact ``argtypes``/``restype`` of all 57 exported functions (35 station + 22 analysis),
+* the exact ``argtypes``/``restype`` of all 61 exported functions (37 station + 24 analysis),
+* the ABI/build-identity handshake that keeps one SDK build per process,
+* one loader transaction shared by ``load_sdk`` / ``load_station`` / ``load_analysis``:
+  directory identity, native modules in dependency order, gates and a rollback that only
+  releases what the attempt acquired,
 * discovery of the two shared libraries (explicit path, environment, package layout),
 * UTF-8 error-buffer helpers (``call_sdk`` / ``error_text`` / ``status_name``).
 
@@ -13,10 +17,12 @@ from __future__ import annotations
 import ctypes as c
 import os
 from pathlib import Path
+import re
 import threading
 
 from .abi import (
     D,
+    EXPECTED_ABI_VERSION,
     EXPECTED_SDK_MAJOR_MINOR,
     HANDLE,
     I,
@@ -24,6 +30,7 @@ from .abi import (
     P,
     U8,
     U16,
+    U32,
     IRArrayView,
     IRBlackbodyReading,
     IRCalcParameters,
@@ -168,14 +175,20 @@ ANALYSIS_SIGNATURES = (
     ("IR_Fft2dMagnitudeF64", (P(D), P(U8), I, I, I64, I, I, I, P(IRFft2dSummary), P(D), P(D))),
 )
 
-# Full export sets: the two version probes and IR_RequestStop are the only entries outside
+# Non-error-convention exports: the version/identity probes take no parameters and return their
+# value directly; IR_RequestStop returns void. They are also part of the export sets so the ELF
+# interposition gate covers them.
+VERSION_PROBE_EXPORTS = ("IR_StationVersion", "IR_AnalysisVersion")
+ABI_PROBE_EXPORTS = ("IR_StationAbiVersion", "IR_AnalysisAbiVersion")
+BUILD_ID_PROBE_EXPORTS = ("IR_StationBuildId", "IR_AnalysisBuildId")
+
+# Full export sets: the probes above and IR_RequestStop are the only entries outside
 # the (..., char *err, int32_t err_bytes) convention.
 STATION_EXPORTS = tuple(name for name, _ in STATION_SIGNATURES) + (
-    "IR_StationVersion", "IR_RequestStop")
-ANALYSIS_EXPORTS = tuple(name for name, _ in ANALYSIS_SIGNATURES) + ("IR_AnalysisVersion",)
+    "IR_StationVersion", "IR_StationAbiVersion", "IR_StationBuildId", "IR_RequestStop")
+ANALYSIS_EXPORTS = tuple(name for name, _ in ANALYSIS_SIGNATURES) + (
+    "IR_AnalysisVersion", "IR_AnalysisAbiVersion", "IR_AnalysisBuildId")
 
-# Number of parameters declared in include/IR_*.h for the non-error-convention exports.
-VERSION_PROBE_EXPORTS = ("IR_StationVersion", "IR_AnalysisVersion")
 STOP_EXPORT = "IR_RequestStop"
 ERROR_CONVENTION_ARGS = len(_ERR_ARGS)
 
@@ -187,11 +200,16 @@ def _bind(library, signatures, flag):
         function = getattr(library, name)
         function.argtypes = (*leading, *_ERR_ARGS)
         function.restype = I
-    for name in VERSION_PROBE_EXPORTS:
+    for name in VERSION_PROBE_EXPORTS + BUILD_ID_PROBE_EXPORTS:
         if hasattr(library, name):
             function = getattr(library, name)
             function.argtypes = ()
             function.restype = c.c_char_p
+    for name in ABI_PROBE_EXPORTS:
+        if hasattr(library, name):
+            function = getattr(library, name)
+            function.argtypes = ()
+            function.restype = U32
     if hasattr(library, STOP_EXPORT):
         function = getattr(library, STOP_EXPORT)
         function.argtypes = ()
@@ -223,16 +241,33 @@ def error_text(buffer):
     return raw.decode("utf-8", errors="replace")
 
 
-def call_sdk(library, name, *args):
-    """Invoke ``name(*args, err, err_bytes)`` and raise ``RuntimeError`` on a non-zero status.
+class SdkCallError(RuntimeError):
+    """A non-zero C ABI status.
 
-    The message keeps the bare ``(<status>)`` group for legacy callers and appends the
-    symbolic name in brackets, e.g. ``IR_SetBlackbody (7) [IR_TIMEOUT] ...``.
+    Stays a :class:`RuntimeError` (existing ``except RuntimeError`` callers keep working) and adds
+    the structured fields callers must branch on instead of parsing the message:
+    ``status``/``code`` (the numeric :class:`IRStatus`), ``function`` and ``text``.
+    """
+
+    def __init__(self, function, status, text):
+        self.function = function
+        self.status = int(status)
+        self.code = self.status
+        self.text = text
+        super().__init__(f"{function} ({self.status}) [{status_name(self.status)}] {text}")
+
+
+def call_sdk(library, name, *args):
+    """Invoke ``name(*args, err, err_bytes)`` and raise :class:`SdkCallError` on a non-zero status.
+
+    The message keeps the bare ``(<status>)`` group for legacy callers and appends the symbolic
+    name in brackets, e.g. ``IR_SetBlackbody (7) [IR_TIMEOUT] ...``; ``error.status`` carries the
+    same number so callers (for example ``IR_CloseDevice`` handle ownership) never parse text.
     """
     error = c.create_string_buffer(1024)
     status = getattr(library, name)(*args, error, len(error))
     if status != 0:
-        raise RuntimeError(f"{name} ({status}) [{status_name(status)}] {error_text(error)}")
+        raise SdkCallError(name, status, error_text(error))
     return status
 
 
@@ -390,6 +425,110 @@ def _read_version(library, name):
     if len(text) > _VERSION_MAX_CHARS:
         raise RuntimeError(f"{name}() version string is too long: {len(text)} chars")
     return text
+
+
+_ABI_MAX = 0xFFFF
+_BUILD_ID_MAX_CHARS = 192
+# abi<version>|commit|config|compiler|arch|build-token - every token is [A-Za-z0-9._-] only, so a
+# build identity can never carry a host path, a drive letter or a control character. The last token
+# is a per-build digest of the build nonce, the effective options and the working-tree content: two
+# real builds never share one identity, not even at the same commit/config/compiler/architecture.
+_BUILD_ID_PATTERN = re.compile(
+    r"^abi(?P<abi>[0-9]{1,5})\|(?P<commit>[A-Za-z0-9._-]{1,64})\|(?P<config>[A-Za-z0-9._-]{1,32})\|"
+    r"(?P<compiler>[A-Za-z0-9._-]{1,48})\|(?P<arch>[A-Za-z0-9._-]{1,32})\|"
+    r"(?P<token>[0-9a-f]{16})$")
+
+# Build identity this process has committed to; the first accepted build wins (see
+# ``_claim_process_build``). Guarded by ``_DLL_LOCK``.
+_PROCESS_BUILD_ID = None
+
+
+def _read_abi_version(library, name):
+    """Read one ``uint32_t`` C ABI layout version from a loaded library."""
+    raw = getattr(library, name)()
+    if not isinstance(raw, int):
+        raise RuntimeError(f"{name}() did not return an integer ABI version: {raw!r}")
+    value = int(raw)
+    if value <= 0 or value > _ABI_MAX:
+        raise RuntimeError(
+            f"{name}() returned an invalid ABI version {value}; expected 1..{_ABI_MAX}")
+    return value
+
+
+def _read_build_id(library, name):
+    """Read one build identity string; malformed or path-carrying values are rejected."""
+    raw = getattr(library, name)()
+    if not raw:
+        raise RuntimeError(f"{name}() returned a null pointer; the build identity is unavailable")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"{name}() did not return valid UTF-8: {raw!r}") from exc
+    if not text or text != text.strip() or len(text) > _BUILD_ID_MAX_CHARS:
+        raise RuntimeError(f"{name}() returned a malformed build identity: {text!r}")
+    if any(ch in text for ch in r"/\:") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise RuntimeError(
+            f"{name}() build identity must not contain paths, drive letters or control "
+            f"characters: {text!r}")
+    if _BUILD_ID_PATTERN.match(text) is None:
+        raise RuntimeError(
+            f"{name}() build identity must look like abi<version>|commit|config|compiler|arch: "
+            f"{text!r}")
+    return text
+
+
+def _validate_build_identity(abi_version, build_id, *, expected_abi=EXPECTED_ABI_VERSION,
+                             label="IR_analysis"):
+    """Reject an ABI this binding was not built for, or an inconsistent identity pair."""
+    if abi_version != expected_abi:
+        raise RuntimeError(
+            f"{label} reports C ABI version {abi_version}, but this irsdk binding requires ABI "
+            f"{expected_abi}; install the matching SDK build")
+    if build_id is not None:
+        match = _BUILD_ID_PATTERN.match(build_id)
+        if match is None:
+            raise RuntimeError(
+                f"{label} build identity {build_id!r} is malformed; expected "
+                f"abi<version>|commit|config|compiler|arch")
+        if int(match.group("abi")) != abi_version:
+            raise RuntimeError(
+                f"{label} build identity {build_id!r} does not match its reported ABI "
+                f"{abi_version}")
+    return build_id
+
+
+def _validate_pair_identity(station_abi, analysis_abi, station_build, analysis_build):
+    """Both libraries of a pair must report one ABI number and one build identity."""
+    _validate_build_identity(analysis_abi, analysis_build, label="IR_analysis")
+    if station_abi != analysis_abi:
+        raise RuntimeError(
+            f"IR_station reports C ABI version {station_abi} but IR_analysis reports "
+            f"{analysis_abi}; a mixed SDK pair is not supported")
+    _validate_build_identity(station_abi, station_build, label="IR_station")
+    if station_build != analysis_build:
+        raise RuntimeError(
+            f"IR_station build identity {station_build!r} does not match IR_analysis build "
+            f"identity {analysis_build!r}; both libraries must come from one build")
+    return station_build
+
+
+def _claim_process_build(build_id):
+    """Bind this process to exactly one SDK build identity.
+
+    Path checks prove *where* the libraries came from; this proves *which build* they are. The
+    first accepted identity wins, so a later load of a different build (same version string,
+    different ABI counter or configuration) is refused instead of silently mixing.
+    """
+    global _PROCESS_BUILD_ID
+    with _DLL_LOCK:
+        if _PROCESS_BUILD_ID is None:
+            _PROCESS_BUILD_ID = build_id
+            return build_id
+        if _PROCESS_BUILD_ID != build_id:
+            raise RuntimeError(
+                f"this process already loaded SDK build {_PROCESS_BUILD_ID!r}; refusing to mix in "
+                f"{build_id!r} - restart the process to switch SDK builds")
+        return build_id
 
 
 def _load_library(directory, file_name):
@@ -728,17 +867,64 @@ def _validate_version_compatibility(station_version=None, analysis_version=None,
             f"{analysis_version!r}; a mixed SDK pair is not supported")
 
 
-def load_station(library_dir=None):
-    """Load and bind ``IR_station`` (plus the ``IR_analysis`` it links against) and gate versions."""
-    directory = resolve_sdk_library_dir(library_dir, library="station")
+class _LoadedBuild:
+    """One loader transaction's result: the requested libraries plus the build identity."""
+
+    __slots__ = ("directory", "analysis", "station", "analysis_version", "station_version",
+                 "abi_version", "build_id")
+
+    def __init__(self, directory, analysis, station, analysis_version, station_version,
+                 abi_version, build_id):
+        self.directory = directory
+        self.analysis = analysis
+        self.station = station
+        self.analysis_version = analysis_version
+        self.station_version = station_version
+        self.abi_version = abi_version
+        self.build_id = build_id
+
+
+def _gate_build_identity(station, analysis, *, want_station):
+    """Run the ABI/build/version gates of one attempt and lock the process to that build.
+
+    ``want_station=False`` is the analysis-only contract: no station module is required and only
+    the analysis identity is checked. Both paths claim the same first-success build identity.
+    """
+    analysis_abi = _read_abi_version(analysis, "IR_AnalysisAbiVersion")
+    analysis_build = _read_build_id(analysis, "IR_AnalysisBuildId")
+    if want_station:
+        build_id = _validate_pair_identity(
+            _read_abi_version(station, "IR_StationAbiVersion"), analysis_abi,
+            _read_build_id(station, "IR_StationBuildId"), analysis_build)
+        station_version = _read_version(station, "IR_StationVersion")
+        analysis_version = _read_version(analysis, "IR_AnalysisVersion")
+        _validate_version_compatibility(station_version=station_version,
+                                        analysis_version=analysis_version)
+    else:
+        build_id = _validate_build_identity(analysis_abi, analysis_build)
+        station_version = None
+        analysis_version = _read_version(analysis, "IR_AnalysisVersion")
+        _validate_version_compatibility(analysis_version=analysis_version)
+    _claim_process_build(build_id)
+    return station_version, analysis_version, analysis_abi, build_id
+
+
+def _open_build(directory, *, want_station):
+    """The single loader transaction shared by ``load_sdk``/``load_station``/``load_analysis``.
+
+    One critical section covers registration, the foreign-module gate, loading in dependency
+    order, native module verification, the ABI/build/version gates, the process-wide build lock
+    and the rollback: a concurrent thread must never observe (or reuse) a directory handle this
+    attempt is about to release. ``want_station=False`` keeps the analysis-only contract.
+    """
+    directory = Path(directory)
     key = str(directory)
     station_name, analysis_name = _library_names()
-    # One critical section covers registration, loading, validation and rollback: a concurrent
-    # thread must never observe (or reuse) a directory handle this attempt is about to release.
+    names = (analysis_name, station_name) if want_station else (analysis_name,)
     with _DLL_LOCK:
         if key in _IN_PROGRESS_DIRS:
             raise RuntimeError(f"Reentrant load of SDK directory in progress: {directory}")
-        _assert_foreign_modules_absent(directory, (analysis_name, station_name))
+        _assert_foreign_modules_absent(directory, names)
         _IN_PROGRESS_DIRS.add(key)
         opened = False
         loaded = []
@@ -748,17 +934,23 @@ def load_station(library_dir=None):
             raw_analysis = _load_library(directory, analysis_name)
             loaded.append(raw_analysis)
             analysis = bind_analysis_dll(raw_analysis)
-            raw_station = _load_library(directory, station_name)
-            loaded.append(raw_station)
-            station = bind_station_dll(raw_station)
-            _verify_loaded_pair(station, analysis, directory, station_name, analysis_name)
-            station_version = _read_version(station, "IR_StationVersion")
-            analysis_version = _read_version(analysis, "IR_AnalysisVersion")
-            _validate_version_compatibility(station_version=station_version,
-                                            analysis_version=analysis_version)
+            station = None
+            if want_station:
+                raw_station = _load_library(directory, station_name)
+                loaded.append(raw_station)
+                station = bind_station_dll(raw_station)
+                _verify_loaded_pair(station, analysis, directory, station_name, analysis_name)
+            else:
+                _verify_loaded_analysis(analysis, directory, analysis_name)
+            station_version, analysis_version, abi_version, build_id = _gate_build_identity(
+                station, analysis, want_station=want_station)
             _COMMITTED_DIRS.add(key)
+            return _LoadedBuild(directory, analysis, station, analysis_version, station_version,
+                                abi_version, build_id)
         except BaseException:
-            # Release this attempt's native handles before the provisional directory handle.
+            # Roll back exactly what this attempt acquired: its own native handles first, then the
+            # provisional directory handle. A directory handle owned by an earlier committed load
+            # is never released here.
             for library in reversed(loaded):
                 _unload_library(library)
             if opened and key not in _COMMITTED_DIRS:
@@ -766,87 +958,42 @@ def load_station(library_dir=None):
             raise
         finally:
             _IN_PROGRESS_DIRS.discard(key)
-    return station
+
+
+def load_station(library_dir=None):
+    """Load and bind ``IR_station`` (plus the ``IR_analysis`` it links against).
+
+    Returns the bound ``IR_station`` handle, as before; the pair is always loaded and gated as one
+    build because ``IR_station`` imports ``IR_analysis``.
+    """
+    directory = resolve_sdk_library_dir(library_dir, library="station")
+    return _open_build(directory, want_station=True).station
 
 
 def load_analysis(library_dir=None):
-    """Load and bind ``IR_analysis`` only, gated on the reported version."""
+    """Load and bind ``IR_analysis`` only (the documented analysis-only entry point)."""
     directory = resolve_sdk_library_dir(library_dir, library="analysis")
-    key = str(directory)
-    _, analysis_name = _library_names()
-    with _DLL_LOCK:
-        if key in _IN_PROGRESS_DIRS:
-            raise RuntimeError(f"Reentrant load of SDK directory in progress: {directory}")
-        _assert_foreign_modules_absent(directory, (analysis_name,))
-        _IN_PROGRESS_DIRS.add(key)
-        opened = False
-        loaded = []
-        try:
-            opened = _open_dll_directory(directory)
-            raw_analysis = _load_library(directory, analysis_name)
-            loaded.append(raw_analysis)
-            analysis = bind_analysis_dll(raw_analysis)
-            _verify_loaded_analysis(analysis, directory, analysis_name)
-            analysis_version = _read_version(analysis, "IR_AnalysisVersion")
-            _validate_version_compatibility(analysis_version=analysis_version)
-            _COMMITTED_DIRS.add(key)
-        except BaseException:
-            for library in reversed(loaded):
-                _unload_library(library)
-            if opened and key not in _COMMITTED_DIRS:
-                _close_dll_directory(directory)
-            raise
-        finally:
-            _IN_PROGRESS_DIRS.discard(key)
-    return analysis
+    return _open_build(directory, want_station=False).analysis
 
 
 class SdkLibraries:
-    """One loaded pair of SDK libraries with the versions reported by the DLLs themselves."""
+    """One loaded pair of SDK libraries with the identity reported by the DLLs themselves.
+
+    ``abi_version`` and ``build_id`` prove the pair comes from one build: the version strings may
+    match while the C ABI layout or the build configuration differs.
+    """
 
     def __init__(self, library_dir):
         self.library_dir = Path(library_dir).resolve()
         if not self.library_dir.is_dir():
             raise FileNotFoundError(f"SDK library directory does not exist: {self.library_dir}")
-        station_name, analysis_name = _library_names()
-        self.analysis = None
-        self.station = None
-        key = str(self.library_dir)
-        with _DLL_LOCK:
-            if key in _IN_PROGRESS_DIRS:
-                raise RuntimeError(
-                    f"Reentrant load of SDK directory in progress: {self.library_dir}")
-            _assert_foreign_modules_absent(self.library_dir, (analysis_name, station_name))
-            _IN_PROGRESS_DIRS.add(key)
-            opened = False
-            loaded = []
-            try:
-                opened = _open_dll_directory(self.library_dir)
-                # Analysis first: IR_station links against IR_analysis on every platform.
-                raw_analysis = _load_library(self.library_dir, analysis_name)
-                loaded.append(raw_analysis)
-                self.analysis = bind_analysis_dll(raw_analysis)
-                raw_station = _load_library(self.library_dir, station_name)
-                loaded.append(raw_station)
-                self.station = bind_station_dll(raw_station)
-                _verify_loaded_pair(self.station, self.analysis, self.library_dir,
-                                    station_name, analysis_name)
-                self.station_version = _read_version(self.station, "IR_StationVersion")
-                self.analysis_version = _read_version(self.analysis, "IR_AnalysisVersion")
-                _validate_version_compatibility(station_version=self.station_version,
-                                                analysis_version=self.analysis_version)
-                _COMMITTED_DIRS.add(key)
-            except BaseException:
-                # Drop this attempt's native handles, then the provisional directory handle.
-                for library in reversed(loaded):
-                    _unload_library(library)
-                self.analysis = None
-                self.station = None
-                if opened and key not in _COMMITTED_DIRS:
-                    _close_dll_directory(self.library_dir)
-                raise
-            finally:
-                _IN_PROGRESS_DIRS.discard(key)
+        build = _open_build(self.library_dir, want_station=True)
+        self.analysis = build.analysis
+        self.station = build.station
+        self.analysis_version = build.analysis_version
+        self.station_version = build.station_version
+        self.abi_version = build.abi_version
+        self.build_id = build.build_id
 
     def __repr__(self):  # pragma: no cover - diagnostics only
         return (f"SdkLibraries(library_dir={str(self.library_dir)!r}, "
@@ -875,18 +1022,22 @@ def sdk_versions(library_dir=None):
         libraries = load_sdk(library_dir)
     except Exception as exc:  # noqa: BLE001 - probes must never fail a report
         return {"library_dir": str(library_dir) if library_dir is not None else None,
-                "station": None, "analysis": None,
+                "station": None, "analysis": None, "abi_version": None, "build_id": None,
                 "error": f"{type(exc).__name__}: {exc}"}
     return {"library_dir": str(libraries.library_dir),
             "station": libraries.station_version,
             "analysis": libraries.analysis_version,
+            "abi_version": libraries.abi_version,
+            "build_id": libraries.build_id,
             "error": None}
 
 
 __all__ = [
     "STATION_SIGNATURES", "ANALYSIS_SIGNATURES", "STATION_EXPORTS", "ANALYSIS_EXPORTS",
-    "VERSION_PROBE_EXPORTS", "STOP_EXPORT", "ERROR_CONVENTION_ARGS",
-    "bind_station_dll", "bind_analysis_dll", "call_sdk", "error_text", "status_name",
+    "VERSION_PROBE_EXPORTS", "ABI_PROBE_EXPORTS", "BUILD_ID_PROBE_EXPORTS",
+    "STOP_EXPORT", "ERROR_CONVENTION_ARGS",
+    "bind_station_dll", "bind_analysis_dll", "call_sdk", "SdkCallError", "error_text",
+    "status_name",
     "resolve_sdk_library_dir", "load_sdk", "load_station", "load_analysis", "sdk_versions",
     "SdkLibraries",
 ]

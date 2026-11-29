@@ -4,6 +4,14 @@ include(CTest)
 include(CMakePackageConfigHelpers)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# The ABI/build identity is generated once per build tree and embedded in both libraries, so a
+# multi-config generator would hand one identity to several configurations. The shipped presets are
+# single-config (Ninja); refuse the ambiguous case instead of silently sharing an identity.
+if(CMAKE_CONFIGURATION_TYPES)
+    message(FATAL_ERROR
+        "IRSDK requires a single-config generator (Ninja/Makefiles) so each configuration gets its "
+        "own ABI/build identity; use CMakePresets.json (windows / windows-release / linux*).")
+endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
@@ -11,9 +19,47 @@ if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 set(IR_SDK_SOURCE_COMMIT "" CACHE STRING "Optional override for recorded source commit")
+# Public C ABI layout version. Independent of the package version: bump it deliberately whenever the
+# C ABI (struct layout, export set or calling contract) changes incompatibly.
+set(IR_SDK_ABI_VERSION 1 CACHE STRING "IR SDK public C ABI version (independent of the package version)")
+# Per-build identity token: generated once per build tree and kept in the cache, so an incremental
+# rebuild of one tree keeps its identity while two independent build trees (same commit, config and
+# options) can never be paired. Clearing the cache or using a new build directory mints a new one.
+set(IR_BUILD_NONCE "" CACHE STRING "Per-build identity token (auto-generated per build tree)")
+if(NOT IR_BUILD_NONCE)
+    string(RANDOM LENGTH 16 ALPHABET "0123456789abcdef" _ir_build_nonce)
+    set(IR_BUILD_NONCE "${_ir_build_nonce}" CACHE STRING
+        "Per-build identity token (auto-generated per build tree)" FORCE)
+endif()
+# Build configuration token: single-config generators use CMAKE_BUILD_TYPE, multi-config builds
+# report the token set by the build (the generated header is configured once per build tree).
+if(CMAKE_BUILD_TYPE)
+    set(IR_BUILD_CONFIG "${CMAKE_BUILD_TYPE}")
+else()
+    set(IR_BUILD_CONFIG "multi-config")
+endif()
+# Bounded fingerprint of the *effective* compile/link configuration of this build tree. Both the
+# base and the configuration-specific flags are included (the configuration flags are what CMake
+# actually applies to the Release/Debug objects and to the shared libraries), plus the runtime
+# library, the C++ dialect and the ABI counter that this project itself uses. Only the digest is
+# passed to the generator: the raw flags contain spaces and would not survive the build tool shell.
+string(TOUPPER "${IR_BUILD_CONFIG}" IR_BUILD_CONFIG_TOKEN)
+set(IR_ABI_BUILD_SETTINGS
+    "cxx=${CMAKE_CXX_FLAGS}"
+    "cxx_${IR_BUILD_CONFIG_TOKEN}=${CMAKE_CXX_FLAGS_${IR_BUILD_CONFIG_TOKEN}}"
+    "c=${CMAKE_C_FLAGS}"
+    "c_${IR_BUILD_CONFIG_TOKEN}=${CMAKE_C_FLAGS_${IR_BUILD_CONFIG_TOKEN}}"
+    "shared_link=${CMAKE_SHARED_LINKER_FLAGS}"
+    "shared_link_${IR_BUILD_CONFIG_TOKEN}=${CMAKE_SHARED_LINKER_FLAGS_${IR_BUILD_CONFIG_TOKEN}}"
+    "exe_link=${CMAKE_EXE_LINKER_FLAGS}"
+    "exe_link_${IR_BUILD_CONFIG_TOKEN}=${CMAKE_EXE_LINKER_FLAGS_${IR_BUILD_CONFIG_TOKEN}}"
+    "generator=${CMAKE_GENERATOR}"
+    "msvc_runtime=${CMAKE_MSVC_RUNTIME_LIBRARY}"
+    "cxx_std=${CMAKE_CXX_STANDARD}/${CMAKE_CXX_EXTENSIONS}"
+    "abi=${IR_SDK_ABI_VERSION}")
+string(SHA256 IR_BUILD_FLAGS_DIGEST "${IR_ABI_BUILD_SETTINGS}")
 set(IR_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(IR_BUILD_INFO_HEADER "${IR_GENERATED_DIR}/ir_build_info.h")
-set(IR_BUILD_INFO_SENTINEL "${IR_GENERATED_DIR}/ir_build_info.stamp")
 set(IR_BUILD_INFO_ARGS
     "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
     "-DBINARY_DIR=${PROJECT_BINARY_DIR}"
@@ -22,6 +68,13 @@ set(IR_BUILD_INFO_ARGS
     "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
     "-DOVERRIDE_COMMIT=${IR_SDK_SOURCE_COMMIT}"
+    "-DABI_VERSION=${IR_SDK_ABI_VERSION}"
+    "-DBUILD_CONFIG=${IR_BUILD_CONFIG}"
+    "-DCOMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+    "-DCOMPILER_VERSION=${CMAKE_CXX_COMPILER_VERSION}"
+    "-DTARGET_ARCH=${CMAKE_SYSTEM_PROCESSOR}"
+    "-DBUILD_NONCE=${IR_BUILD_NONCE}"
+    "-DBUILD_FLAGS=${IR_BUILD_FLAGS_DIGEST}"
 )
 if(WIN32)
     list(APPEND IR_BUILD_INFO_ARGS "-DWIN32_RC=ON")
@@ -39,16 +92,41 @@ execute_process(
 if(NOT IR_BUILD_INFO_INIT_STATUS EQUAL 0)
     message(FATAL_ERROR "Failed to initialize generated build metadata")
 endif()
+# The identity header is a real rule output that depends on every source input, so the build system
+# orders its generation before the identity translation units and re-runs it whenever the tree
+# changes. Regenerating from a parallel custom target would race those compiles: the header could be
+# rewritten after ``version.cpp`` was already compiled with the previous identity.
+file(GLOB_RECURSE IR_IDENTITY_INPUTS RELATIVE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/*")
+list(FILTER IR_IDENTITY_INPUTS EXCLUDE REGEX "^实验/")
+list(FILTER IR_IDENTITY_INPUTS EXCLUDE REGEX "^\\.git/")
+# A build tree inside the source tree (the Linux presets use <source>/build-<preset>) must never
+# be an input of the generated header, or the rule would depend on its own output.
+file(RELATIVE_PATH IR_BINARY_RELATIVE "${PROJECT_SOURCE_DIR}" "${PROJECT_BINARY_DIR}")
+if(IR_BINARY_RELATIVE AND NOT IR_BINARY_RELATIVE MATCHES "^\\.\\.(^|/)")
+    list(FILTER IR_IDENTITY_INPUTS EXCLUDE REGEX "^${IR_BINARY_RELATIVE}/")
+endif()
+list(FILTER IR_IDENTITY_INPUTS EXCLUDE REGEX "^build-")
+foreach(_git_state IN ITEMS ".git/HEAD" ".git/index" ".git/logs/HEAD" ".git/packed-refs")
+    if(EXISTS "${PROJECT_SOURCE_DIR}/${_git_state}")
+        list(APPEND IR_IDENTITY_INPUTS "${_git_state}")
+    endif()
+endforeach()
+list(APPEND IR_IDENTITY_INPUTS "cmake/generate_build_info.cmake")
 add_custom_command(
-    OUTPUT "${IR_BUILD_INFO_SENTINEL}"
-    BYPRODUCTS ${IR_BUILD_INFO_BYPRODUCTS}
+    OUTPUT ${IR_BUILD_INFO_BYPRODUCTS}
     COMMAND "${CMAKE_COMMAND}" ${IR_BUILD_INFO_ARGS} -P "${PROJECT_SOURCE_DIR}/cmake/generate_build_info.cmake"
+    DEPENDS ${IR_IDENTITY_INPUTS}
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     COMMENT "Checking build version metadata"
     VERBATIM
 )
-set_source_files_properties("${IR_BUILD_INFO_SENTINEL}" PROPERTIES SYMBOLIC TRUE)
-add_custom_target(ir_build_info DEPENDS "${IR_BUILD_INFO_SENTINEL}")
+add_custom_target(ir_build_info DEPENDS ${IR_BUILD_INFO_BYPRODUCTS})
+set_source_files_properties(
+    station/version.cpp analysis/basic_stats.cpp
+    PROPERTIES OBJECT_DEPENDS "${IR_BUILD_INFO_HEADER}"
+)
+
+find_package(Threads REQUIRED)
 find_package(Threads REQUIRED)
 find_path(IR_ASIO_INCLUDE_DIR asio.hpp
     HINTS "${PROJECT_SOURCE_DIR}/third_party/asio/include" REQUIRED)
@@ -65,6 +143,7 @@ add_library(IR_analysis SHARED
     analysis/composable_ops.cpp
     analysis/spectral_ops.cpp)
 add_dependencies(IR_analysis ir_build_info)
+target_include_directories(IR_analysis PRIVATE "${IR_GENERATED_DIR}")
 target_compile_definitions(IR_analysis PRIVATE IR_ANALYSIS_BUILD
     IR_ANALYSIS_VERSION="${PROJECT_VERSION}")
 if(WIN32)
@@ -159,6 +238,11 @@ function(ir_add_metric_plugin target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /utf-8)
     endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # Same unload contract as the SDK libraries: GCC C++ template statics must not emit
+        # STB_GNU_UNIQUE symbols, which would keep the module mapped after dlclose().
+        target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-gnu-unique>)
+    endif()
     target_include_directories(${target_name} PRIVATE "${PROJECT_SOURCE_DIR}/include")
     target_compile_features(${target_name} PRIVATE cxx_std_20)
     set_target_properties(${target_name} PROPERTIES
@@ -186,7 +270,8 @@ if(BUILD_TESTING)
     if(NOT WIN32)
         target_link_libraries(c_client PRIVATE m)
     endif()
-    add_test(NAME c_client COMMAND c_client "${PROJECT_VERSION}")
+    add_test(NAME c_client COMMAND c_client "${PROJECT_VERSION}" "${IR_BUILD_CONFIG}"
+        "${PROJECT_SOURCE_DIR}")
     add_executable(gb_gjb_test sdk_tests/gb_gjb_test.cpp)
     target_link_libraries(gb_gjb_test PRIVATE IR_analysis)
     add_test(NAME gb_gjb COMMAND gb_gjb_test)
@@ -272,7 +357,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(visa_link_test PRIVATE -UNDEBUG)
         endif()
-        add_test(NAME visa_link COMMAND visa_link_test "$<TARGET_FILE:ir_test_mock_visa>")
+        add_test(NAME visa_link COMMAND visa_link_test "$<TARGET_FILE:ir_test_mock_visa>" "$<TARGET_FILE:IR_station>")
     endif()
     add_executable(plugin_abi_test
         sdk_tests/plugin_abi_test.cpp
@@ -309,6 +394,23 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/sdk_tests/raw_replay_cli_test.py"
             --capture-accept "$<TARGET_FILE:ir_capture_accept>" --fixture-parent "${PROJECT_BINARY_DIR}")
         set_tests_properties(ir_run_recipe_offline_check ir_capture_accept_soak PROPERTIES TIMEOUT 60)
+
+        # Package identity gate (independent target): read-only ABI/build-identity pairing check
+        # that packaging runs before staging. No device, no dlopen, no network.
+        # Station template install path: exact set, verbatim @/${}/$<> literals, UTF-8, CRLF->LF.
+        add_test(NAME station_template_install COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/sdk_tests/station_template_install_test.py"
+            --cmake "${CMAKE_COMMAND}" --repo-root "${PROJECT_SOURCE_DIR}"
+            --generated-stations "${PROJECT_BINARY_DIR}/generated/stations"
+            --fixture-parent "${PROJECT_BINARY_DIR}")
+        set_tests_properties(station_template_install PROPERTIES TIMEOUT 120)
+
+        add_test(NAME package_identity COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/sdk_tests/package_identity_test.py"
+            --package-script "${PROJECT_SOURCE_DIR}/tools/package_sdk.py"
+            --station "$<TARGET_FILE:IR_station>" --analysis "$<TARGET_FILE:IR_analysis>"
+            --fixture-parent "${PROJECT_BINARY_DIR}")
+        set_tests_properties(package_identity PROPERTIES TIMEOUT 60)
 
         add_test(NAME python_binding_abi COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/sdk_tests/python_binding_abi_test.py"
@@ -427,7 +529,38 @@ install(DIRECTORY simulators/ DESTINATION simulators
     PATTERN "__pycache__" EXCLUDE
     PATTERN "*.pyc" EXCLUDE
     PATTERN "*.pyo" EXCLUDE)
+# Packaged station templates are installed with UNIX line endings from a copy generated in the build
+# tree: the worktree may carry CRLF for these tracked JSONs (see .gitattributes) while the tracked
+# content is LF, so installing the worktree bytes made a Windows and a Linux install disagree. Only
+# this JSON family is affected and the source files stay untouched. The transform (verbatim content,
+# no @/$ expansion, CRLF->LF, trailing-newline rule) lives in cmake/normalize_install_text.cmake and
+# is exercised by the station_template_install test. The sources are configure dependencies, and the
+# glob uses CONFIGURE_DEPENDS, so editing or adding a station JSON re-runs configure and the next
+# build/install picks it up; the installed set is derived from the same glob that is excluded from
+# the directory install below, so no template can be silently dropped.
+include("${PROJECT_SOURCE_DIR}/cmake/normalize_install_text.cmake")
+set(IR_STATION_TEMPLATE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/stations")
+file(MAKE_DIRECTORY "${IR_STATION_TEMPLATE_DIR}")
+file(GLOB IR_STATION_TEMPLATE_FILES CONFIGURE_DEPENDS
+    RELATIVE "${PROJECT_SOURCE_DIR}/examples/stations"
+    "${PROJECT_SOURCE_DIR}/examples/stations/*.json")
+if(NOT IR_STATION_TEMPLATE_FILES)
+    message(FATAL_ERROR "examples/stations contains no station JSON templates")
+endif()
+set(IR_STATION_TEMPLATE_OUTPUTS "")
+set(IR_STATION_TEMPLATE_INPUTS "")
+foreach(_name IN LISTS IR_STATION_TEMPLATE_FILES)
+    set(_station_source "${PROJECT_SOURCE_DIR}/examples/stations/${_name}")
+    set(_output "${IR_STATION_TEMPLATE_DIR}/${_name}")
+    ir_install_text_lf("${_station_source}" "${_output}")
+    list(APPEND IR_STATION_TEMPLATE_OUTPUTS "${_output}")
+    list(APPEND IR_STATION_TEMPLATE_INPUTS "${_station_source}")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IR_STATION_TEMPLATE_INPUTS})
+install(FILES ${IR_STATION_TEMPLATE_OUTPUTS} DESTINATION examples/stations)
+
 install(DIRECTORY examples/ DESTINATION examples
+    PATTERN "stations/*.json" EXCLUDE
     PATTERN "output" EXCLUDE
     PATTERN "tc002a_640" EXCLUDE
     PATTERN "s07_1280" EXCLUDE

@@ -252,6 +252,18 @@ std::string pluginFilename(const char *stem)
 
 } // namespace
 
+// The v2 descriptor layout is part of the binary contract on every platform: the host walks the
+// plugin's flat descriptor array with sizeof(IRMetricPlugin) as the stride. Any accidental change
+// must fail the build and force an explicit protocol revision instead of silently corrupting
+// loaded plugins.
+static_assert(sizeof(IRMetricPlugin) == 48, "IRMetricPlugin v2 size is frozen");
+static_assert(offsetof(IRMetricPlugin, abi_version) == 0, "abi_version offset is frozen");
+static_assert(offsetof(IRMetricPlugin, plugin_id) == 8, "plugin_id offset is frozen");
+static_assert(offsetof(IRMetricPlugin, method_name) == 16, "method_name offset is frozen");
+static_assert(offsetof(IRMetricPlugin, default_input_key) == 24, "input key offset is frozen");
+static_assert(offsetof(IRMetricPlugin, prepare) == 32, "prepare offset is frozen");
+static_assert(offsetof(IRMetricPlugin, execute) == 40, "execute offset is frozen");
+
 #ifdef _WIN32
 int wmain(int argc, wchar_t **argv)
 #else
@@ -706,7 +718,12 @@ int main(int argc, char **argv)
     CHECK(rr.cleanup_status == IR_OK);
     CHECK(cancelCtx.sawSlowStart.load());
     CHECK(cancelCtx.sawSlowFailed.load());
-    CHECK(Json::parse(readText(outCancel / "result.json")).at("run_status") == "CANCELLED");
+    // The slow plugin also probes alloc_double_map/alloc_byte_mask after the stop flag is set; the
+    // host gate must return IR_CANCELLED before validation/allocation, so the marker must be absent.
+    CHECK(std::string(err).find("alloc cancel gate missing") == std::string::npos);
+    const auto cancelResult = Json::parse(readText(outCancel / "result.json"));
+    CHECK(cancelResult.at("run_status") == "CANCELLED");
+    CHECK(cancelResult.dump().find("alloc cancel gate missing") == std::string::npos);
 
     // 8. Same-step input/output aliasing and duplicate output slot names are rejected.
     const Json aliasRecipe{

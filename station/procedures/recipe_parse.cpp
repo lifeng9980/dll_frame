@@ -172,6 +172,20 @@ StationConfig parseStation(const char *text)
 {
     const auto root = parseJson(text, "station JSON");
     require(root.is_object(), IR_BAD_ARGUMENT, "station JSON must contain an object");
+    // ``roles`` marks the Station/BenchHub station format (role mapping such as detector_power /
+    // cooler_power). That format carries the product lifecycle - ordered OFF verification,
+    // residual-current checks and the shared-instrument lease - which stays in Station/BenchHub.
+    // The native recipe engine only drives generic device stations, so it must not become a
+    // second lifecycle entry. Rejecting here happens before any device is opened or written, and
+    // it never infers roles from device kinds or channel numbers.
+    // Boundary note: the App HIL script (dll_frame_use python/station/hil_accept_step4.py) strips
+    // ``roles`` before invoking the CLI and drives the real detector power through recipe power
+    // steps; that conversion entry is App-owned and tracked on the App side.
+    if (root.contains("roles"))
+        throw Error(IR_UNSUPPORTED,
+                    "station.roles belongs to the Station/BenchHub station format (role mapping, "
+                    "e.g. detector/cooler power); the native recipe engine only accepts generic "
+                    "device stations - run this station through Station/BenchHub");
     allowFields(root, {"schemav", "acquisition", "devices", "plugins"}, "station");
     (void)optionalInteger(root, "schemav", 1, 1, 1, "station");
 

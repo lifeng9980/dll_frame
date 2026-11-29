@@ -5,7 +5,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
-#include <array>
+#include <vector>
 
 namespace ir::transport {
 namespace {
@@ -16,6 +16,9 @@ using api::require;
 using Status = int32_t;
 using Object = uint32_t;
 #ifdef IR_VISA_TEST_OVERRIDE
+// Test-only canary: this literal exists only in binaries compiled with IR_VISA_TEST_OVERRIDE, so
+// sdk_tests/visa_link_test.cpp can prove that a shipped IR_station.dll never carries the seam.
+constexpr const char *TestSeamCanary = "IR_VISA_TEST_OVERRIDE:test-seam";
 std::wstring &testVisaRuntimePath()
 {
     static std::wstring path;
@@ -23,6 +26,9 @@ std::wstring &testVisaRuntimePath()
 }
 #endif
 constexpr Status VisaTimeout = -1073807339;
+// VI_SUCCESS_SYNC (VPP-4.3): the operation completed synchronously. The runtime still queues the
+// I/O completion event for it, so the host keeps the uniform "wait for the event" path.
+constexpr Status VisaSuccessSync = 0x3fff009b;
 constexpr Status VisaLocked = -1073807345;
 constexpr Status VisaBusy = -1073807246;
 constexpr Status VisaMaxCount = 0x3fff0006;
@@ -47,55 +53,90 @@ uint32_t remaining(Deadline deadline)
     return static_cast<uint32_t>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
 }
 
-struct VisaModule {
+HMODULE loadVisaModule()
+{
 #ifdef IR_VISA_TEST_OVERRIDE
     // Test-only seam (see asio_link.h): IR_station.dll is never compiled with this override, so
     // production always resolves the NI-VISA runtime from System32 only. The test passes an
     // already anchored absolute path, so dependencies resolve next to the mock runtime.
-    HMODULE handle = testVisaRuntimePath().empty()
+    return testVisaRuntimePath().empty()
         ? nullptr
         : LoadLibraryExW(testVisaRuntimePath().c_str(), nullptr,
                          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
-    HMODULE handle = LoadLibraryExW(L"visa64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return LoadLibraryExW(L"visa64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #endif
-    ~VisaModule() { if (handle) FreeLibrary(handle); }
+}
 
-    template<typename... Args>
-    auto function(const char *name) const
-    {
-        require(handle != nullptr, IR_UNSUPPORTED, "VISA transport requires the Windows x64 NI-VISA runtime (visa64.dll)");
-        auto address = GetProcAddress(handle, name);
-        require(address != nullptr, IR_UNSUPPORTED, std::string("VISA runtime is missing ") + name);
-        return reinterpret_cast<Status(WINAPI *)(Args...)>(address);
-    }
+template<typename... Args>
+auto visaFunction(HMODULE module, const char *name)
+{
+    require(module != nullptr, IR_UNSUPPORTED,
+            std::string("VISA transport requires the Windows x64 NI-VISA runtime (visa64.dll)")
+#ifdef IR_VISA_TEST_OVERRIDE
+                + " [" + TestSeamCanary + "]"
+#endif
+    );
+    auto address = GetProcAddress(module, name);
+    require(address != nullptr, IR_UNSUPPORTED, std::string("VISA runtime is missing ") + name);
+    return reinterpret_cast<Status(WINAPI *)(Args...)>(address);
+}
+
+/**
+ * Everything one request hands to the runtime, allocated once when the link is created.
+ *
+ * Quarantine means abandoning this block (unique_ptr::release): the module reference, the session
+ * handles and the transfer buffers then stay alive for the rest of the process. The fail-closed
+ * path performs no allocation and touches no shared registry, so it cannot throw and cannot free
+ * memory the runtime may still write to.
+ */
+struct SessionState {
+    HMODULE module{};
+    Object manager{};
+    Object device{};
+    std::vector<unsigned char> writeBuffer;
+    std::vector<unsigned char> readBuffer = std::vector<unsigned char>(4096);
 };
 
 class VisaLink final : public ScpiLink {
-    VisaModule module_;
     using AsyncIo = Status(WINAPI *)(Object, unsigned char *, uint32_t, Object *);
-    const AsyncIo write_ = module_.function<Object, unsigned char *, uint32_t, Object *>("viWriteAsync");
-    const AsyncIo read_ = module_.function<Object, unsigned char *, uint32_t, Object *>("viReadAsync");
     using Close = Status(WINAPI *)(Object);
-    const Close close_ = module_.function<Object>("viClose");
-    Object manager_{};
-    Object device_{};
+    std::unique_ptr<SessionState> state_{std::make_unique<SessionState>()};
+    AsyncIo write_{};
+    AsyncIo read_{};
+    Close close_{};
+
+    /** Refuses use after a quarantine or after a session-ending teardown. */
+    SessionState &requireLiveState()
+    {
+        require(state_ != nullptr, IR_IO_ERROR,
+                "VISA link was quarantined after an unprovable teardown; the session is not reusable");
+        require(state_->device != 0, IR_IO_ERROR, "VISA session is closed; open a new link");
+        return *state_;
+    }
 
     uint64_t transfer(AsyncIo start, unsigned char *buffer, uint32_t size, Deadline deadline)
     {
-        const auto set = module_.function<Object, uint32_t, uintptr_t>("viSetAttribute");
-        const auto wait = module_.function<Object, uint32_t, uint32_t, uint32_t *, Object *>("viWaitOnEvent");
-        const auto get = module_.function<Object, uint32_t, void *>("viGetAttribute");
-        const auto terminate = module_.function<Object, uint16_t, Object>("viTerminate");
-        check(set(device_, TimeoutAttribute, remaining(deadline)), "viSetAttribute(timeout)");
+        SessionState &state = requireLiveState();
+        const auto set = visaFunction<Object, uint32_t, uintptr_t>(state.module, "viSetAttribute");
+        const auto wait = visaFunction<Object, uint32_t, uint32_t, uint32_t *, Object *>(state.module, "viWaitOnEvent");
+        const auto get = visaFunction<Object, uint32_t, void *>(state.module, "viGetAttribute");
+        const auto terminate = visaFunction<Object, uint16_t, Object>(state.module, "viTerminate");
+        check(set(state.device, TimeoutAttribute, remaining(deadline)), "viSetAttribute(timeout)");
         Object job{};
-        check(start(device_, buffer, size, &job), start == read_ ? "viReadAsync" : "viWriteAsync");
+        // VI_SUCCESS_SYNC still queues the I/O completion event (IVI VPP-4.3 §6.1.17), so a
+        // synchronous completion runs the same viWaitOnEvent + viGetAttribute path as an
+        // asynchronous one instead of returning before the event is consumed. Job id and event are
+        // not correlated here because the link is strict request/response: at most one job is in
+        // flight per session, and every failed transfer closes its session (VPP-4.3 aborts that
+        // session's pending I/O), so a stale event cannot reach a later transfer.
+        check(start(state.device, buffer, size, &job), start == read_ ? "viReadAsync" : "viWriteAsync");
         Object event{};
         try {
             uint32_t type{};
             Status status;
             do {
-                status = wait(device_, IoCompletion, std::min(remaining(deadline), 25u), &type, &event);
+                status = wait(state.device, IoCompletion, std::min(remaining(deadline), 25u), &type, &event);
             } while (status == VisaTimeout);
             check(status, "viWaitOnEvent");
             Status result{};
@@ -109,42 +150,66 @@ class VisaLink final : public ScpiLink {
             return count;
         } catch (...) {
             if (event) close_(event);
-            terminate(device_, 0, job);
-            close_(device_); // End pending operations before releasing the caller's buffer.
-            device_ = 0;
-            throw;
+            // Fail closed: the link-owned buffers may only be reused or released once the runtime
+            // proves the pending I/O is over. viTerminate aborts the exact job; a successful
+            // viClose(session) aborts that session's pending I/O (VPP-4.3). If both fail, nothing
+            // proves the runtime stopped touching the buffers, so the whole state block is
+            // abandoned instead of freed.
+            const bool jobAborted = job == 0 || terminate(state.device, 0, job) >= 0;
+            const Status closeStatus = close_(state.device);
+            if (closeStatus >= 0) {
+                state.device = 0;
+                throw;
+            }
+            (void)state_.release(); // No allocation, no shared state: the block simply stays alive.
+            throw Error(IR_IO_ERROR,
+                        std::string("VISA session teardown is unprovable (viTerminate ") +
+                            (jobAborted ? "succeeded but viClose failed" : "failed") +
+                            ", viClose returned " + std::to_string(closeStatus) +
+                            "); session, module and transfer buffers quarantined");
         }
     }
 
 public:
     ~VisaLink() override
     {
-        if (device_) close_(device_);
-        if (manager_) close_(manager_);
+        if (!state_) return; // Quarantined: the state block is kept alive on purpose.
+        SessionState &state = *state_;
+        if (state.device != 0 && close_ != nullptr) close_(state.device);
+        if (state.manager != 0 && close_ != nullptr) close_(state.manager);
+        if (state.module != nullptr) FreeLibrary(state.module);
     }
 
     void open(const std::string &resource, Deadline deadline)
     {
-        const auto openManager = module_.function<Object *>("viOpenDefaultRM");
-        const auto openResource = module_.function<Object, const char *, uint32_t, uint32_t, Object *>("viOpen");
-        const auto enable = module_.function<Object, uint32_t, uint16_t, uint32_t>("viEnableEvent");
-        check(openManager(&manager_), "viOpenDefaultRM");
-        check(openResource(manager_, resource.c_str(), 1, remaining(deadline), &device_), "viOpen");
-        check(enable(device_, IoCompletion, 1, 0), "viEnableEvent");
+        SessionState &state = *state_;
+        state.module = loadVisaModule();
+        write_ = visaFunction<Object, unsigned char *, uint32_t, Object *>(state.module, "viWriteAsync");
+        read_ = visaFunction<Object, unsigned char *, uint32_t, Object *>(state.module, "viReadAsync");
+        close_ = visaFunction<Object>(state.module, "viClose");
+        const auto openManager = visaFunction<Object *>(state.module, "viOpenDefaultRM");
+        const auto openResource = visaFunction<Object, const char *, uint32_t, uint32_t, Object *>(state.module, "viOpen");
+        const auto enable = visaFunction<Object, uint32_t, uint16_t, uint32_t>(state.module, "viEnableEvent");
+        check(openManager(&state.manager), "viOpenDefaultRM");
+        check(openResource(state.manager, resource.c_str(), 1, remaining(deadline), &state.device), "viOpen");
+        check(enable(state.device, IoCompletion, 1, 0), "viEnableEvent");
     }
 
     void discardSerialInput() override {}
 
     void writeAll(std::string_view bytes, Deadline deadline) override
     {
-        auto data = reinterpret_cast<unsigned char *>(const_cast<char *>(bytes.data()));
-        require(transfer(write_, data, static_cast<uint32_t>(bytes.size()), deadline) == bytes.size(),
+        SessionState &state = requireLiveState();
+        std::vector<unsigned char> &buffer = state.writeBuffer;
+        buffer.assign(bytes.begin(), bytes.end());
+        require(transfer(write_, buffer.data(), static_cast<uint32_t>(buffer.size()), deadline) == buffer.size(),
                 IR_IO_ERROR, "Incomplete VISA command write");
     }
 
     std::string readDelimited(char delimiter, Deadline deadline) override
     {
-        std::array<unsigned char, 4096> buffer{};
+        SessionState &state = requireLiveState();
+        std::vector<unsigned char> &buffer = state.readBuffer;
         const auto count = transfer(read_, buffer.data(), static_cast<uint32_t>(buffer.size()), deadline);
         std::string reply(reinterpret_cast<const char *>(buffer.data()), static_cast<size_t>(count));
         const auto end = reply.find(delimiter);

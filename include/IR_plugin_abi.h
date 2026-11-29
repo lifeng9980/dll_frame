@@ -86,6 +86,13 @@ typedef struct IRHostCallbacks {
     void (*log_message)(void *host_ctx, int32_t level, const char *message_utf8);
 } IRHostCallbacks;
 
+/* IR_PLUGIN_ABI_VERSION 2 layout is frozen: sizeof == 48, with abi_version@0, plugin_id@8,
+ * method_name@16, default_input_key@24, prepare@32, execute@40 (offset 4..7 is padding).
+ * The host walks the flat ``const IRMetricPlugin[]`` returned by ir_plugin_query with
+ * ``sizeof(IRMetricPlugin)`` as the stride, so adding, removing, reordering or resizing a field
+ * breaks every existing plugin array. Such a change requires a new self-describing query protocol
+ * (pointer list with per-descriptor size) and a version bump - never "append a field and read it".
+ */
 typedef struct IRMetricPlugin {
     uint32_t abi_version;
     const char *plugin_id;
