@@ -25,6 +25,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 
 namespace {
@@ -189,12 +190,13 @@ std::filesystem::path mockRuntimePath(int argc, char **argv)
 std::string gLastError;
 
 int32_t runLink(const std::function<void(ir::transport::ScpiLink &, ir::transport::Deadline)> &action,
-                std::chrono::milliseconds budget)
+                std::chrono::milliseconds budget,
+                const std::string &resource = "USB0::MOCK::INSTR")
 {
     gLastError.clear();
     try {
         const auto deadline = after(budget);
-        auto link = ir::transport::openVisaLink("USB0::MOCK::INSTR", deadline);
+        auto link = ir::transport::openVisaLink(resource, deadline);
         action(*link, deadline);
         return IR_OK;
     } catch (const ir::api::Error &error) {
@@ -361,7 +363,7 @@ void testUnprovableTeardownQuarantines(const MockVisa &mock)
     mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
     const auto status = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
         link.readDelimited('\n', deadline);
-    }, std::chrono::milliseconds(150));
+    }, std::chrono::milliseconds(150), "USB0::MOCK::TEARDOWN");
 
     CHECK(status == IR_IO_ERROR);
     CHECK(gLastError.find("quarantined") != std::string::npos);
@@ -380,7 +382,7 @@ void testQuarantinedLinkRefusesFurtherUse(const MockVisa &mock)
     // reusing session state the runtime may still own.
     mock.reset(-1);
     mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
-    auto link = ir::transport::openVisaLink("USB0::MOCK::INSTR", after(std::chrono::milliseconds(150)));
+    auto link = ir::transport::openVisaLink("USB0::MOCK::LINKFAIL", after(std::chrono::milliseconds(150)));
     int32_t first = IR_OK;
     try {
         (void)link->readDelimited('\n', after(std::chrono::milliseconds(150)));
@@ -416,6 +418,124 @@ void testQuarantinedLinkRefusesFurtherUse(const MockVisa &mock)
     const auto stats = mock.stats();
     CHECK(stats[StatReadAsync] == readsAfterFailure);
     CHECK(stats[StatWriteAsync] == writesAfterFailure); // nothing reached the runtime again
+}
+
+void testQuarantinedResourceRefusesReopen(const MockVisa &mock)
+{
+    // An unprovable teardown isolates the physical VISA resource, not just the link object: a retry
+    // loop (or a new device handle) must not be able to accumulate one leaked SessionState per
+    // attempt. The resource key is the exact string passed to openVisaLink().
+    const std::string resource = "USB0::MOCK::QUARANTINE";
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
+    const int32_t first = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.readDelimited('\n', deadline);
+    }, std::chrono::milliseconds(150), resource);
+    CHECK(first == IR_IO_ERROR);
+    const int32_t opensAfterFailure = mock.stats()[StatOpen];
+
+    int32_t reopen = IR_OK;
+    std::string reopenText;
+    try {
+        (void)ir::transport::openVisaLink(resource, after(std::chrono::seconds(1)));
+    } catch (const ir::api::Error &error) {
+        reopen = error.code;
+        reopenText = error.what();
+    }
+    CHECK(reopen == IR_IO_ERROR);
+    CHECK(reopenText.find("quarantined") != std::string::npos);
+    CHECK(mock.stats()[StatOpen] == opensAfterFailure);
+
+    std::array<int32_t, 4> statuses{IR_OK, IR_OK, IR_OK, IR_OK};
+    std::array<std::thread, 4> threads;
+    for (std::size_t index = 0; index < threads.size(); ++index) {
+        threads[index] = std::thread([&resource, &statuses, index] {
+            try {
+                (void)ir::transport::openVisaLink(resource, after(std::chrono::seconds(1)));
+            } catch (const ir::api::Error &error) {
+                statuses[index] = error.code;
+            }
+        });
+    }
+    for (auto &thread : threads) thread.join();
+    for (const int32_t status : statuses) CHECK(status == IR_IO_ERROR);
+    CHECK(mock.stats()[StatOpen] == opensAfterFailure);
+
+    mock.reset(0);
+    CHECK(runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll(Command, deadline);
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    }, std::chrono::seconds(1), "USB0::MOCK::INDEPENDENT") == IR_OK);
+
+    const auto roundTrip = [](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll(Command, deadline);
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    };
+    CHECK(runLink(roundTrip, std::chrono::seconds(1), "USB0::MOCK::REUSABLE") == IR_OK);
+    CHECK(runLink(roundTrip, std::chrono::seconds(1), "USB0::MOCK::REUSABLE") == IR_OK);
+}
+
+void testQuarantineKeyIsCaseInsensitive(const MockVisa &mock)
+{
+    // The registry key mirrors the device endpoint key (lowercaseAscii of the resource), so a
+    // differently cased spelling of the same physical resource cannot bypass the quarantine.
+    mock.reset(-1);
+    mock.setFaults(FaultFailTerminate | FaultFailCloseDevice);
+    const int32_t first = runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.readDelimited('\n', deadline);
+    }, std::chrono::milliseconds(150), "USB0::MOCK::CaseKey");
+    CHECK(first == IR_IO_ERROR);
+    const int32_t opensAfterFailure = mock.stats()[StatOpen];
+
+    for (const char *variant : {"USB0::MOCK::CASEKEY", "usb0::mock::casekey", "Usb0::Mock::CaseKey"}) {
+        int32_t status = IR_OK;
+        std::string text;
+        try {
+            (void)ir::transport::openVisaLink(variant, after(std::chrono::seconds(1)));
+        } catch (const ir::api::Error &error) {
+            status = error.code;
+            text = error.what();
+        }
+        CHECK(status == IR_IO_ERROR);
+        CHECK(text.find("quarantined") != std::string::npos);
+    }
+    CHECK(mock.stats()[StatOpen] == opensAfterFailure);
+}
+
+void testActiveResourceClaimIsExclusive(const MockVisa &mock)
+{
+    // While a resource is open in this process a second open fails as IR_BUSY; destroying the owner
+    // releases the claim, so the same resource can be opened again afterwards.
+    mock.reset(0);
+    const std::string resource = "USB0::MOCK::EXCLUSIVE";
+    auto owner = ir::transport::openVisaLink(resource, after(std::chrono::seconds(1)));
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int32_t status = IR_OK;
+        try {
+            (void)ir::transport::openVisaLink(resource, after(std::chrono::seconds(1)));
+        } catch (const ir::api::Error &error) {
+            status = error.code;
+        }
+        CHECK(status == IR_BUSY);
+    }
+
+    int32_t threaded = IR_OK;
+    std::thread contender([&resource, &threaded] {
+        try {
+            (void)ir::transport::openVisaLink(resource, after(std::chrono::seconds(1)));
+        } catch (const ir::api::Error &error) {
+            threaded = error.code;
+        }
+    });
+    contender.join();
+    CHECK(threaded == IR_BUSY);
+
+    owner.reset();
+    CHECK(runLink([](ir::transport::ScpiLink &link, ir::transport::Deadline deadline) {
+        link.writeAll(Command, deadline);
+        CHECK(link.readDelimited('\n', deadline) == Reply);
+    }, std::chrono::seconds(1), resource) == IR_OK);
 }
 
 void testClosedSessionRefusesReuse(const MockVisa &mock)
@@ -581,6 +701,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    try {
     testAsyncCompletion(mock);
     testCancellation(mock);
     testDeadlineTimeout(mock);
@@ -588,6 +709,9 @@ int main(int argc, char **argv)
     testSyncCompletionWithoutJobId(mock);
     testTerminateFailureReliesOnSessionClose(mock);
     testUnprovableTeardownQuarantines(mock);
+    testQuarantinedResourceRefusesReopen(mock);
+    testQuarantineKeyIsCaseInsensitive(mock);
+    testActiveResourceClaimIsExclusive(mock);
     testQuarantinedLinkRefusesFurtherUse(mock);
     testClosedSessionRefusesReuse(mock);
     testStaleEventNotDeliveredToNextTransfer(mock);
@@ -599,6 +723,14 @@ int main(int argc, char **argv)
         return 2;
     }
     testShippedLibraryHasNoTestSeam(anchoredPath(std::filesystem::path(argv[2])));
+    } catch (const ir::api::Error &error) {
+        std::fprintf(stderr, "FAIL: unexpected SDK error escaped a VISA test: %s (code %d)\n",
+                     error.what(), error.code);
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "FAIL: unexpected exception escaped a VISA test\n");
+        return 1;
+    }
 
     if (gFailures != 0) {
         std::fprintf(stderr, "%d VISA link check(s) failed\n", gFailures);

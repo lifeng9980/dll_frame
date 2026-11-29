@@ -5,6 +5,8 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace ir::transport {
@@ -53,6 +55,83 @@ uint32_t remaining(Deadline deadline)
     return static_cast<uint32_t>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
 }
 
+/**
+ * Process-level ownership of VISA resources, keyed by ``lowercaseAscii(resource)`` exactly like the
+ * device endpoint key (``device_api.cpp`` builds ``"visa:" + lowercaseAscii(options.visaResource)``).
+ * No vendor-specific alias guessing happens here; only that ASCII normalization is applied.
+ *
+ * States per key:
+ *   (absent)  -> free
+ *   active    -> a link is currently open (claim); a second open of the same key fails as IR_BUSY
+ *   quarantined -> a teardown could not be proven; permanently refuses until the process restarts
+ *
+ * ADR-01: the key is registered on the normal open path (that claim may allocate, before any VISA
+ * session exists). A normal close or a failed open releases the key again; only quarantine keeps it.
+ * The failure path only *marks* an existing entry: marking never allocates and never calls into the
+ * runtime while the registry lock is held, so the unproven SessionState can stay alive safely.
+ */
+class QuarantineRegistry {
+public:
+    enum class Claim {
+        ok,
+        busy,
+        quarantined
+    };
+
+    static QuarantineRegistry &instance()
+    {
+        static auto *registry = new QuarantineRegistry();
+        return *registry;
+    }
+
+    /** Normal open path: takes the active claim or reports why it cannot. */
+    Claim claim(std::string_view key)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(key);
+        if (it != entries_.end())
+            return it->second ? Claim::quarantined : Claim::busy;
+        entries_.try_emplace(std::string(key), false);
+        return Claim::ok;
+    }
+
+    /** Normal teardown path: frees an active claim; a quarantined key stays forever. */
+    void release(std::string_view key) noexcept
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = entries_.find(key);
+            if (it != entries_.end() && !it->second)
+                entries_.erase(it);
+        }
+        catch (...)
+        {
+            // Nothing is freed here; the caller already finished its own teardown.
+        }
+    }
+
+    /** Failure path: marks the existing active claim as permanently quarantined. */
+    void quarantine(std::string_view key) noexcept
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = entries_.find(key);
+            if (it != entries_.end())
+                it->second = true;
+        }
+        catch (...)
+        {
+            // The caller keeps the unproven state block alive either way; never free it here.
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::map<std::string, bool, std::less<>> entries_; // value: quarantined?
+};
+
 HMODULE loadVisaModule()
 {
 #ifdef IR_VISA_TEST_OVERRIDE
@@ -87,13 +166,16 @@ auto visaFunction(HMODULE module, const char *name)
  *
  * Quarantine means abandoning this block (unique_ptr::release): the module reference, the session
  * handles and the transfer buffers then stay alive for the rest of the process. The fail-closed
- * path performs no allocation and touches no shared registry, so it cannot throw and cannot free
- * memory the runtime may still write to.
+ * path first marks the pre-registered quarantine key (a bounded, allocation-free registry update
+ * that performs no runtime call), then abandons this block, so it neither throws nor frees memory
+ * the runtime may still write to.
  */
 struct SessionState {
     HMODULE module{};
     Object manager{};
     Object device{};
+    // Normalized registry key (lowercaseAscii of the resource given to openVisaLink).
+    std::string resourceKey;
     std::vector<unsigned char> writeBuffer;
     std::vector<unsigned char> readBuffer = std::vector<unsigned char>(4096);
 };
@@ -105,6 +187,9 @@ class VisaLink final : public ScpiLink {
     AsyncIo write_{};
     AsyncIo read_{};
     Close close_{};
+    // True only after this link took the registry claim; a rejected open must not release a claim
+    // owned by another link.
+    bool claimed_{false};
 
     /** Refuses use after a quarantine or after a session-ending teardown. */
     SessionState &requireLiveState()
@@ -161,7 +246,11 @@ class VisaLink final : public ScpiLink {
                 state.device = 0;
                 throw;
             }
-            (void)state_.release(); // No allocation, no shared state: the block simply stays alive.
+            // Mark the resource before abandoning the block: the registration already exists, so
+            // this neither allocates nor calls into the runtime, and later opens of the same
+            // resource fail closed instead of accumulating another leaked session per retry.
+            QuarantineRegistry::instance().quarantine(state.resourceKey);
+            (void)state_.release(); // The block simply stays alive; never free an unproven session.
             throw Error(IR_IO_ERROR,
                         std::string("VISA session teardown is unprovable (viTerminate ") +
                             (jobAborted ? "succeeded but viClose failed" : "failed") +
@@ -173,16 +262,35 @@ class VisaLink final : public ScpiLink {
 public:
     ~VisaLink() override
     {
-        if (!state_) return; // Quarantined: the state block is kept alive on purpose.
+        if (!state_) return; // Quarantined: the state block and its registry key stay on purpose.
         SessionState &state = *state_;
         if (state.device != 0 && close_ != nullptr) close_(state.device);
         if (state.manager != 0 && close_ != nullptr) close_(state.manager);
+        // Free this link's active claim (also covers a failed open after the claim). The registry
+        // lock is never held across a runtime call, and this path performs no VISA call.
+        if (claimed_)
+            QuarantineRegistry::instance().release(state.resourceKey);
         if (state.module != nullptr) FreeLibrary(state.module);
     }
 
     void open(const std::string &resource, Deadline deadline)
     {
         SessionState &state = *state_;
+        state.resourceKey = api::lowercaseAscii(resource);
+        switch (QuarantineRegistry::instance().claim(state.resourceKey))
+        {
+        case QuarantineRegistry::Claim::ok:
+            break;
+        case QuarantineRegistry::Claim::busy:
+            throw Error(IR_BUSY, "VISA resource '" + resource +
+                                     "' already has an active session in this process");
+        case QuarantineRegistry::Claim::quarantined:
+            throw Error(IR_IO_ERROR,
+                        "VISA resource '" + resource +
+                            "' is quarantined after an unprovable teardown; this process refuses "
+                            "it until restart, even if the instrument itself recovers");
+        }
+        claimed_ = true;
         state.module = loadVisaModule();
         write_ = visaFunction<Object, unsigned char *, uint32_t, Object *>(state.module, "viWriteAsync");
         read_ = visaFunction<Object, unsigned char *, uint32_t, Object *>(state.module, "viReadAsync");

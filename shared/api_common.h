@@ -10,6 +10,15 @@
 
 namespace ir::api
 {
+/** ASCII-only lowercase, used wherever an endpoint or resource identifies one physical key (the
+ *  device endpoint keys and the VISA quarantine key must agree; no vendor-specific aliasing). */
+inline std::string lowercaseAscii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    return value;
+}
 struct Error : std::runtime_error
 {
     int32_t code;

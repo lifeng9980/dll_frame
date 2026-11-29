@@ -146,14 +146,6 @@ private:
     std::string_view path_;
 };
 
-std::string lowercaseAscii(std::string value)
-{
-    std::transform(value.begin(), value.end(), value.begin(), [](char c) {
-        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-    });
-    return value;
-}
-
 /**
  * Absolute, canonical spelling of a configured driver path, so ``plugin.dll``, ``./plugin.dll``
  * and the absolute spelling of the same file all identify one physical driver. Windows keys are
