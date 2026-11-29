@@ -284,8 +284,14 @@ if(BUILD_TESTING)
         target_link_libraries(analysis_algorithms_c PRIVATE m)
     endif()
     add_test(NAME analysis_algorithms_c COMMAND analysis_algorithms_c)
-    add_executable(composable_ops_test sdk_tests/composable_ops_test.cpp)
-    target_link_libraries(composable_ops_test PRIVATE IR_analysis)
+    # The plugin client contract (exception guard + UTF-8 truncation, v2 descriptor layout,
+    # U16/U32 batch view) is pinned here with the statically linked good-plugin fixture: it needs
+    # no Recipe host, no dynamic plugin load and no hardware, so it survives independent of the
+    # Recipe-driven ``plugin_abi`` integration test.
+    add_executable(composable_ops_test
+        sdk_tests/composable_ops_test.cpp
+        sdk_tests/plugins/test_plugin_good.cpp)
+    target_link_libraries(composable_ops_test PRIVATE IR_analysis Threads::Threads)
     add_test(NAME composable_ops COMMAND composable_ops_test)
     add_executable(drift_nodisk_test sdk_tests/drift_nodisk_test.cpp)
     target_link_libraries(drift_nodisk_test PRIVATE IR_station IR_analysis)
@@ -360,8 +366,7 @@ if(BUILD_TESTING)
         add_test(NAME visa_link COMMAND visa_link_test "$<TARGET_FILE:ir_test_mock_visa>" "$<TARGET_FILE:IR_station>")
     endif()
     add_executable(plugin_abi_test
-        sdk_tests/plugin_abi_test.cpp
-        sdk_tests/plugins/test_plugin_good.cpp)
+        sdk_tests/plugin_abi_test.cpp)
     target_include_directories(plugin_abi_test SYSTEM PRIVATE
         "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
     target_link_libraries(plugin_abi_test PRIVATE IR_station Threads::Threads)

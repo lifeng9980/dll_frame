@@ -1,12 +1,19 @@
 #include "IR_analysis.h"
+#include "IR_plugin_abi.h"
+#include "IR_plugin_cxx.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <numeric>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -36,6 +43,129 @@ void checkNear(double actual, double expected, double tol, const char *label, in
 
 #define CHECK(cond) checkTrue((cond), #cond, __LINE__)
 #define CHECK_NEAR(actual, expected, tol) checkNear((actual), (expected), (tol), #actual, __LINE__)
+
+extern "C" int32_t ir_plugin_query(const IRMetricPlugin **out_list,
+                             uint32_t *out_count);
+
+void testPluginGuardUtf8Error()
+{
+    const auto throwUtf8 = []() -> int32_t { throw std::runtime_error("A\xE6\xB5\x8B!"); };
+    const struct {
+        int32_t capacity;
+        std::string_view expected;
+    } cases[]{
+        {0, ""}, {1, ""}, {2, "A"}, {3, "A"}, {4, "A"},
+        {5, "A\xE6\xB5\x8B"}, {6, "A\xE6\xB5\x8B!"}
+    };
+    for (const auto &[capacity, expected] : cases) {
+        char err[] = "#######";
+        CHECK(ir_plugin_guard(err, capacity, throwUtf8) == IR_COMPUTATION_FAILED);
+        if (capacity > 0) {
+            CHECK(std::string_view(err, expected.size()) == expected);
+            CHECK(err[expected.size()] == '\0');
+        }
+        CHECK(err[capacity] == '#');
+    }
+    CHECK(ir_plugin_guard(nullptr, 0, throwUtf8) == IR_COMPUTATION_FAILED);
+}
+
+struct U32PluginHost {
+    IRArrayView array{};
+    IRFrameStamp stamps[2]{};
+    std::vector<double> spanMap;
+    std::map<std::string, double> scalars;
+};
+
+int32_t getU32Slot(void *hostCtx, const char *, IRSlotView *outView)
+{
+    if (!hostCtx || !outView)
+        return IR_NULL_POINTER;
+    auto &host = *static_cast<U32PluginHost *>(hostCtx);
+    *outView = IRSlotView{};
+    outView->slot_kind = IR_PLUGIN_SLOT_BATCH;
+    outView->array = host.array;
+    outView->valid_bits = 20;
+    outView->stamps = host.stamps;
+    return IR_OK;
+}
+
+int32_t hasU32Output(void *, const char *key)
+{
+    return key && std::string(key) == "span_map" ? 1 : 0;
+}
+
+int32_t allocateU32Span(void *hostCtx, const char *key, int32_t width, int32_t height,
+                        double **outData)
+{
+    if (!hostCtx || !key || !outData)
+        return IR_NULL_POINTER;
+    auto &host = *static_cast<U32PluginHost *>(hostCtx);
+    if (std::string(key) != "span_map" || width <= 0 || height <= 0)
+        return IR_BAD_ARGUMENT;
+    host.spanMap.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0.0);
+    *outData = host.spanMap.data();
+    return IR_OK;
+}
+
+int32_t emitU32Scalar(void *hostCtx, const char *suffix, double value)
+{
+    if (!hostCtx || !suffix)
+        return IR_NULL_POINTER;
+    static_cast<U32PluginHost *>(hostCtx)->scalars[suffix] = value;
+    return IR_OK;
+}
+
+void testU32PluginView()
+{
+    const IRMetricPlugin *plugins = nullptr;
+    uint32_t count = 0;
+    CHECK(ir_plugin_query(&plugins, &count) == IR_OK);
+    CHECK(plugins != nullptr && count > 0);
+    if (!plugins || count == 0)
+        return;
+
+    const IRMetricPlugin *pixelSpan = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::string(plugins[i].method_name) == "plugin:test.pixel_span") {
+            pixelSpan = &plugins[i];
+            break;
+        }
+    }
+    CHECK(pixelSpan != nullptr);
+    if (!pixelSpan)
+        return;
+
+    const uint32_t pixels[]{0, 70000, 100000, 200000, 10, 65000, 110000, 210000};
+    U32PluginHost context;
+    context.array = IRArrayView{pixels, sizeof(pixels), IR_TYPE_U32, 2, 2, 2};
+    IRHostCallbacks callbacks{};
+    callbacks.host_ctx = &context;
+    callbacks.has_slot = &hasU32Output;
+    callbacks.get_slot = &getU32Slot;
+    callbacks.alloc_double_map = &allocateU32Span;
+    callbacks.emit_scalar = &emitU32Scalar;
+    char err[256]{};
+    CHECK(pixelSpan->execute(&callbacks, IRGeometry{2, 2, 20}, "{}", err, sizeof err) == IR_OK);
+    CHECK(context.array.data == pixels);
+    CHECK(context.spanMap.size() == 4);
+    if (context.spanMap.size() == 4) {
+        CHECK(context.spanMap[0] == 10.0);
+        CHECK(context.spanMap[1] == 5000.0);
+        CHECK(context.spanMap[2] == 10000.0);
+        CHECK(context.spanMap[3] == 10000.0);
+    }
+    CHECK(context.scalars.contains(".min_dn"));
+    CHECK(context.scalars.contains(".max_dn"));
+    CHECK(context.scalars.contains(".span_dn"));
+    if (context.scalars.contains(".min_dn")) CHECK(context.scalars.at(".min_dn") == 0.0);
+    if (context.scalars.contains(".max_dn")) CHECK(context.scalars.at(".max_dn") == 210000.0);
+    if (context.scalars.contains(".span_dn")) CHECK(context.scalars.at(".span_dn") == 210000.0);
+
+    context.array.byte_size = sizeof(pixels) - 1;
+    context.spanMap.clear();
+    context.scalars.clear();
+    CHECK(pixelSpan->execute(&callbacks, IRGeometry{2, 2, 20}, "{}", err, sizeof err) == IR_BAD_ARGUMENT);
+}
 
 void testNucBuilderAffineAndFrameStats()
 {
@@ -599,8 +729,22 @@ void testFft2dMagnitude()
 
 } // namespace
 
+// The v2 descriptor layout is part of the binary contract on every platform: the host walks the
+// plugin's flat descriptor array with sizeof(IRMetricPlugin) as the stride. Any accidental change
+// must fail the build and force an explicit protocol revision instead of silently corrupting
+// loaded plugins.
+static_assert(sizeof(IRMetricPlugin) == 48, "IRMetricPlugin v2 size is frozen");
+static_assert(offsetof(IRMetricPlugin, abi_version) == 0, "abi_version offset is frozen");
+static_assert(offsetof(IRMetricPlugin, plugin_id) == 8, "plugin_id offset is frozen");
+static_assert(offsetof(IRMetricPlugin, method_name) == 16, "method_name offset is frozen");
+static_assert(offsetof(IRMetricPlugin, default_input_key) == 24, "input key offset is frozen");
+static_assert(offsetof(IRMetricPlugin, prepare) == 32, "prepare offset is frozen");
+static_assert(offsetof(IRMetricPlugin, execute) == 40, "execute offset is frozen");
+
 int main()
 {
+    testPluginGuardUtf8Error();
+    testU32PluginView();
     testNucBuilderAffineAndFrameStats();
     testMapSummaryAndBinaryAndThresholds();
     testSpatialLowHighPass15x15WithDcAndBlindMask();
