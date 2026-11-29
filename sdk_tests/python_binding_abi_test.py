@@ -397,6 +397,13 @@ def check_library_discovery(irsdk):
         (prefix_cmake / "IRSDKConfig.cmake").write_bytes(b"")
         with _Environment(IRSDK_DIR=prefix_cmake):
             assert irsdk.resolve_sdk_library_dir() == prefixed.resolve()
+        # ... or at the config FILE itself: an explicit IRSDKConfig.cmake path must map to its
+        # package directory (install layout and archive layout), never to the package-relative
+        # fallback inside bindings/python.
+        with _Environment(IRSDK_DIR=prefix_cmake / "IRSDKConfig.cmake"):
+            assert irsdk.resolve_sdk_library_dir() == prefixed.resolve()
+        with _Environment(IRSDK_DIR=archive_cmake / "IRSDKConfig.cmake"):
+            assert irsdk.resolve_sdk_library_dir() == archived.resolve()
         # IR_SDK_ROOT points at an install prefix -> <prefix>/bin (or <prefix>/lib).
         with _Environment(IR_SDK_ROOT=root / "prefix"):
             assert irsdk.resolve_sdk_library_dir() == prefixed.resolve()

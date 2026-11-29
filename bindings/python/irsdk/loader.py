@@ -341,7 +341,12 @@ def _is_cmake_package_dir(entry):
 
 
 def _expand_entry(entry):
-    """Directories probed for one search entry (prefix, archive root, or package dir)."""
+    """Directories probed for one search entry (prefix, archive root, package dir, or config file)."""
+    if entry.name.lower() == "irsdkconfig.cmake" and entry.is_file():
+        # An explicitly named config file maps to its package directory first, so the caller's
+        # prefix/archive keeps priority over the package-relative fallback exactly like the
+        # directory form (``<archive>/cmake`` or ``<prefix>/lib/cmake/IRSDK``).
+        entry = entry.parent
     roots = [entry]
     if _is_cmake_package_dir(entry):
         # <archive>/cmake -> <archive>; <prefix>/lib/cmake/IRSDK -> <prefix>.
@@ -364,8 +369,8 @@ def resolve_sdk_library_dir(candidate=None, *, library="both"):
     Search order: ``candidate`` -> ``IR_SDK_LIB_DIR`` -> ``IR_SDK_BIN_DIR`` -> ``IRSDK_DIR``
     -> ``IR_SDK_ROOT`` -> package-relative roots. Each entry is accepted directly or via its
     platform sub-directories (``windows-x64/bin``, ``bin`` / ``linux-x86_64/lib``, ``lib``).
-    CMake-style entries (``<archive>/cmake``, ``<prefix>/lib/cmake/IRSDK``, any directory with
-    ``IRSDKConfig.cmake``) are also expanded to their ``<archive>`` / ``<prefix>`` root.
+    CMake package directories are also expanded to their archive or install prefix.
+    An existing ``IRSDKConfig.cmake`` file is treated as its containing package directory.
     Pair validation: ``library="station"`` and ``"both"`` require the station *and* analysis
     library files, ``library="analysis"`` requires the analysis file only.
     """
