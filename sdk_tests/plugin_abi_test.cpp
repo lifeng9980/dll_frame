@@ -715,6 +715,100 @@ void testMetricHostDriftContext(const fs::path &srcPluginDir)
     IR_MetricHostClose(host);
 }
 
+/* Host contract gaps that Recipe's plugin_abi test used to cover implicitly:
+ * single-library UTF-8 path loading, optional slots, and callback-failure precedence over a
+ * plugin that still reports success. */
+void testMetricHostContractGaps(const fs::path &srcPluginDir, const fs::path &meanPlugin)
+{
+    char err[1024]{};
+    TempDirGuard root("\xE6\xB5\x8B\xE8\xAF\x95 \xE5\xAE\xBF\xE4\xB8\xBB \xE7\x9B\xAE\xE5\xBD\x95");
+    const fs::path cjkDir = root.path() / fromUtf8("\xE5\x8D\x95\xE5\xBA\x93 \xE6\x8F\x92\xE4\xBB\xB6");
+    fs::create_directories(cjkDir);
+    const fs::path copiedMean = cjkDir / meanPlugin.filename();
+    fs::copy_file(meanPlugin, copiedMean, fs::copy_options::overwrite_existing);
+
+    // 1) Explicit single-library load through a UTF-8 path with spaces and CJK.
+    IRMetricHostOptions options{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                utf8(copiedMean).c_str()};
+    IRMetricHost *host = nullptr;
+    CHECK(IR_MetricHostOpen(&options, &host, err, sizeof err) == IR_OK);
+    uint16_t pixels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    IRFrameStamp stamps[2]{};
+    auto batchInput = [&](const char *key) {
+        IRMetricHostInput input{};
+        input.struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+        input.io_key = key;
+        input.view.slot_kind = IR_PLUGIN_SLOT_BATCH;
+        input.view.array = IRArrayView{pixels, sizeof pixels, IR_TYPE_U16, 2, 2, 2};
+        input.view.valid_bits = 16;
+        input.view.stamps = stamps;
+        input.stamp_capacity = 2;
+        return input;
+    };
+    IRMetricHostInput meanInput = batchInput("frames");
+    IRMetricHostScalar mean{".mean_dn", "DN", 12345.0};
+    IRMetricHostRunOptions meanRun{};
+    meanRun.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    meanRun.method_name = "plugin:example.mean_dn";
+    meanRun.params_json = "{}";
+    meanRun.geometry = IRGeometry{2, 2, 16};
+    meanRun.inputs = &meanInput;
+    meanRun.input_count = 1;
+    meanRun.scalars = &mean;
+    meanRun.scalar_capacity = 1;
+    IRMetricHostRunResult result{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0, 0};
+    CHECK(IR_MetricHostRun(host, &meanRun, &result, err, sizeof err) == IR_OK);
+    CHECK(std::abs(mean.value - 3.5) < 1e-12);
+    IR_MetricHostClose(host);
+
+    // 2) Optional input slot: absent is allowed, present is exposed via has_slot.
+    const std::string goodPath = utf8(srcPluginDir / pluginFilename("ir_test_plugin_good"));
+    IRMetricHostOptions goodOptions{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                    goodPath.c_str()};
+    CHECK(IR_MetricHostOpen(&goodOptions, &host, err, sizeof err) == IR_OK);
+    IRMetricHostInput required = batchInput("frames");
+    IRMetricHostScalar seen{".extra_seen", "count", 12345.0};
+    IRMetricHostRunOptions optionalRun{};
+    optionalRun.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    optionalRun.method_name = "plugin:test.optional_input";
+    optionalRun.params_json = "{}";
+    optionalRun.geometry = IRGeometry{2, 2, 16};
+    optionalRun.inputs = &required;
+    optionalRun.input_count = 1;
+    optionalRun.scalars = &seen;
+    optionalRun.scalar_capacity = 1;
+    CHECK(IR_MetricHostRun(host, &optionalRun, &result, err, sizeof err) == IR_OK);
+    CHECK(seen.value == 0.0);
+
+    IRMetricHostInput both[2] = {batchInput("frames"), batchInput("extra")};
+    IRMetricHostRunOptions optionalPresent = optionalRun;
+    optionalPresent.inputs = both;
+    optionalPresent.input_count = 2;
+    CHECK(IR_MetricHostRun(host, &optionalPresent, &result, err, sizeof err) == IR_OK);
+    CHECK(seen.value == 1.0);
+
+    // 3) Callback failure wins over a plugin that ignores it and returns success.
+    double outMapData[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap outMap{"out_map", outMapData, 2, 2, sizeof outMapData};
+    IRMetricHostScalar dupScalar{".mean_out", "DN", 12345.0};
+    IRMetricHostRunOptions duplicate{};
+    duplicate.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    duplicate.method_name = "plugin:test.duplicate_alloc";
+    duplicate.params_json = "{}";
+    duplicate.geometry = IRGeometry{2, 2, 16};
+    duplicate.inputs = &required;
+    duplicate.input_count = 1;
+    duplicate.maps = &outMap;
+    duplicate.map_capacity = 1;
+    duplicate.scalars = &dupScalar;
+    duplicate.scalar_capacity = 1;
+    CHECK(IR_MetricHostRun(host, &duplicate, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && result.scalars_written == 0);
+    CHECK(outMapData[0] == 999.0 && dupScalar.value == 12345.0);
+
+    IR_MetricHostClose(host);
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -742,6 +836,7 @@ int main(int argc, char **argv)
     testMetricHostBoundaries(srcPluginDir, meanPlugin);
     testMetricHostDerivedIo(srcPluginDir);
     testMetricHostDriftContext(srcPluginDir);
+    testMetricHostContractGaps(srcPluginDir, meanPlugin);
 
     // Chinese + spaces directory to verify UTF-8 path handling across Windows & Linux.
     TempDirGuard root("\xE6\xB5\x8B\xE8\xAF\x95 \xE6\x8F\x92\xE4\xBB\xB6 \xE7\x9B\xAE\xE5\xBD\x95");

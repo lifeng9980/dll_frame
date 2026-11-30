@@ -540,6 +540,34 @@ int32_t execDriftIo(const IRHostCallbacks *host, IRGeometry geometry, const char
     });
 }
 
+
+int32_t prepOptionalInput(const IRPrepareCallbacks *prep, const char *, char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!prep || !prep->prepare_ctx)
+            return IR_NULL_POINTER;
+        int32_t bound = 0;
+        int32_t st = prep->require_input_slot(prep->prepare_ctx, "frames",
+                                              IR_PLUGIN_SLOT_BATCH, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->require_input_slot(prep->prepare_ctx, "extra",
+                                      IR_PLUGIN_SLOT_BATCH, 0, &bound);
+        if (st != IR_OK) return st;
+        return prep->declare_scalar_output(prep->prepare_ctx, ".extra_seen", "count");
+    });
+}
+
+int32_t execOptionalInput(const IRHostCallbacks *host, IRGeometry, const char *,
+                          char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!host || !host->host_ctx || !host->has_slot || !host->emit_scalar)
+            return IR_NULL_POINTER;
+        const int32_t seen = host->has_slot(host->host_ctx, "extra") ? 1 : 0;
+        return host->emit_scalar(host->host_ctx, ".extra_seen", static_cast<double>(seen));
+    });
+}
+
 const IRMetricPlugin kPlugins[]{
     {
         IR_PLUGIN_ABI_VERSION,
@@ -620,6 +648,14 @@ const IRMetricPlugin kPlugins[]{
         "ctx",
         prepDriftIo,
         execDriftIo
+    },
+    {
+        IR_PLUGIN_ABI_VERSION,
+        "ir.test.suite",
+        "plugin:test.optional_input",
+        "frames",
+        prepOptionalInput,
+        execOptionalInput
     }
 };
 
