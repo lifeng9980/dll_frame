@@ -279,6 +279,9 @@ Assert-ExportSet $StationDll @(
     "IR_ListCaptureDevices",
     "IR_ListSerialPorts",
     "IR_MeasureDetectorCurrent",
+    "IR_MetricHostClose",
+    "IR_MetricHostOpen",
+    "IR_MetricHostRun",
     "IR_OpenDevice",
     "IR_OpenFrames",
     "IR_ReadBlackbody",
@@ -548,6 +551,19 @@ $null = Invoke-External -FilePath $pythonPath -WorkingDirectory $RepoRoot `
     -Arguments @("-B", (Join-Path $RepoRoot "sdk_tests\raw_replay_cli_test.py"),
                  "--plugin-example", $PkgCli,
                  "--plugin-dll", $ExamplePlugin, "--fixture-parent", $TempRecipesDir)
+
+# Standalone-plugin smoke (Recipe-free): the packaged official binding plus the same-package
+# IR_station drive the v2 mean_dn example built from the unpacked examples through
+# IR_MetricHostOpen/Run/Close. The binding, both libraries and the plugin must each live under
+# their expected package/client-build root, and diagnostics must fail loudly.
+$hostSmokeRes = Invoke-External -FilePath $pythonPath -WorkingDirectory $PkgRoot `
+    -Environment @{ IR_SDK_LIB_DIR = ""; IR_SDK_BIN_DIR = ""; IRSDK_DIR = ""; IR_SDK_ROOT = "" } `
+    -Arguments @("-B", (Join-Path $RepoRoot "sdk_tests\package_plugin_smoke.py"),
+                 "--package-root", $PkgRoot,
+                 "--bindings", (Join-Path $PkgRoot "bindings\python"),
+                 "--plugin", $ExamplePlugin,
+                 "--plugin-root", $ClientBuildDir)
+Write-Host "  Packaged standalone metric-host plugin smoke: $($hostSmokeRes.StdOut.Trim())"
 
 $OfflineStationObj = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "examples\stations\offline.json"), $Utf8NoBom) | ConvertFrom-Json
 $OfflineStationObj.acquisition.source = "replay"

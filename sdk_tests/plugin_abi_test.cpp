@@ -727,11 +727,17 @@ void testMetricHostContractGaps(const fs::path &srcPluginDir, const fs::path &me
     const fs::path copiedMean = cjkDir / meanPlugin.filename();
     fs::copy_file(meanPlugin, copiedMean, fs::copy_options::overwrite_existing);
 
-    // 1) Explicit single-library load through a UTF-8 path with spaces and CJK.
+    // 1) Explicit single-library load through a UTF-8 path with spaces and CJK. The UTF-8
+    // string outlives IR_MetricHostOpen(): a temporary would dangle once the full expression ends.
+    const std::string copiedMeanUtf8 = utf8(copiedMean);
     IRMetricHostOptions options{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
-                                utf8(copiedMean).c_str()};
+                                copiedMeanUtf8.c_str()};
     IRMetricHost *host = nullptr;
-    CHECK(IR_MetricHostOpen(&options, &host, err, sizeof err) == IR_OK);
+    const int32_t cjkOpen = IR_MetricHostOpen(&options, &host, err, sizeof err);
+    if (cjkOpen != IR_OK)
+        std::cerr << "metric host open failed status=" << cjkOpen << " err=" << err
+                  << " path=" << copiedMeanUtf8 << std::endl;
+    CHECK(cjkOpen == IR_OK);
     uint16_t pixels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     IRFrameStamp stamps[2]{};
     auto batchInput = [&](const char *key) {
