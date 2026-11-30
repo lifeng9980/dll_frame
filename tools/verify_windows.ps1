@@ -581,7 +581,7 @@ $BindingSmoke = "import ctypes, sys; sys.path.insert(0, sys.argv[1]); import irs
     "sizes = irsdk.verify_struct_sizes(); " + `
     "libs = irsdk.load_sdk(); " + `
     "assert libs.station_version == sys.argv[2] == libs.analysis_version, (libs.station_version, libs.analysis_version); " + `
-    "assert len(sizes) == 41, len(sizes); " + `
+    "assert len(sizes) == 48, len(sizes); " + `
     "assert len(irsdk.STATION_EXPORTS) == 40 and len(irsdk.ANALYSIS_EXPORTS) == 24; " + `
     "assert libs.abi_version == libs.station.IR_StationAbiVersion() == libs.analysis.IR_AnalysisAbiVersion(); " + `
     "assert libs.build_id == libs.station.IR_StationBuildId().decode() == libs.analysis.IR_AnalysisBuildId().decode(); " + `

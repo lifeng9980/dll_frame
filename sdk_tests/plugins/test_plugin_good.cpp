@@ -428,6 +428,68 @@ int32_t execTwoMaps(const IRHostCallbacks *host, IRGeometry geometry, const char
     });
 }
 
+
+int32_t prepMixedIo(const IRPrepareCallbacks *prep, const char *, char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!prep || !prep->prepare_ctx)
+            return IR_NULL_POINTER;
+        int32_t bound = 0;
+        int32_t st = prep->require_input_slot(prep->prepare_ctx, "in_map",
+                                              IR_PLUGIN_SLOT_DOUBLE_MAP, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->require_input_slot(prep->prepare_ctx, "in_mask",
+                                      IR_PLUGIN_SLOT_BYTE_MASK, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->bind_output_slot(prep->prepare_ctx, "out_map",
+                                    IR_PLUGIN_SLOT_DOUBLE_MAP, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->bind_output_slot(prep->prepare_ctx, "out_mask",
+                                    IR_PLUGIN_SLOT_BYTE_MASK, 1, &bound);
+        if (st != IR_OK) return st;
+        return prep->declare_scalar_output(prep->prepare_ctx, ".sum", "DN");
+    });
+}
+
+int32_t execMixedIo(const IRHostCallbacks *host, IRGeometry geometry, const char *,
+                    char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!host || !host->host_ctx || !host->get_slot || !host->alloc_double_map ||
+            !host->alloc_byte_mask || !host->emit_scalar)
+            return IR_NULL_POINTER;
+        IRSlotView inMap{};
+        IRSlotView inMask{};
+        int32_t st = host->get_slot(host->host_ctx, "in_map", &inMap);
+        if (st != IR_OK) return st;
+        st = host->get_slot(host->host_ctx, "in_mask", &inMask);
+        if (st != IR_OK) return st;
+        const size_t count = static_cast<size_t>(geometry.width) *
+                             static_cast<size_t>(geometry.height);
+        if (inMap.array.data_type != IR_TYPE_F64 || inMask.array.data_type != IR_TYPE_U8 ||
+            inMap.array.byte_size < count * sizeof(double) ||
+            inMask.array.byte_size < count)
+            return IR_BAD_ARGUMENT;
+        const auto *mapIn = static_cast<const double *>(inMap.array.data);
+        const auto *maskIn = static_cast<const uint8_t *>(inMask.array.data);
+        double *mapOut = nullptr;
+        uint8_t *maskOut = nullptr;
+        st = host->alloc_double_map(host->host_ctx, "out_map", geometry.width,
+                                    geometry.height, &mapOut);
+        if (st != IR_OK) return st;
+        st = host->alloc_byte_mask(host->host_ctx, "out_mask", geometry.width,
+                                   geometry.height, &maskOut);
+        if (st != IR_OK) return st;
+        double sum = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            mapOut[i] = mapIn[i] * 2.0 + (maskIn[i] ? 10.0 : 0.0);
+            maskOut[i] = maskIn[i] ? 1 : 0;
+            sum += mapOut[i];
+        }
+        return host->emit_scalar(host->host_ctx, ".sum", sum);
+    });
+}
+
 const IRMetricPlugin kPlugins[]{
     {
         IR_PLUGIN_ABI_VERSION,
@@ -492,6 +554,14 @@ const IRMetricPlugin kPlugins[]{
         "frames",
         prepTwoMaps,
         execTwoMaps
+    },
+    {
+        IR_PLUGIN_ABI_VERSION,
+        "ir.test.suite",
+        "plugin:test.mixed_io",
+        "in_map",
+        prepMixedIo,
+        execMixedIo
     }
 };
 

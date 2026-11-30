@@ -3,7 +3,7 @@
 Independent opinions are compared 1:1:
 
 1. the C compiler (``c_client --dump-abi-layout``) for size, alignment and **every field
-   offset** of all 41 public structs in ``include/IR_*.h``;
+   offset** of all 48 public structs in ``include/IR_*.h``;
 2. :data:`irsdk.EXPECTED_SIZES`, asserted by ``irsdk.verify_struct_sizes()`` at import time;
 3. ``ctypes.sizeof`` / ``ctypes.alignment`` / ``field.offset`` of the mirrored structs.
 

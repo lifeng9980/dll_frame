@@ -71,6 +71,10 @@ struct CallMap {
     IRMetricHostMap *map{nullptr};
 };
 
+struct CallMask {
+    IRMetricHostMask *mask{nullptr};
+};
+
 struct CallScalar {
     IRMetricHostScalar *scalar{nullptr};
     std::string unit;
@@ -82,9 +86,10 @@ class PrepareBridge {
 public:
     PrepareBridge(std::map<std::string, CallInput, std::less<>> &inputs,
                   std::map<std::string, CallMap, std::less<>> &maps,
+                  std::map<std::string, CallMask, std::less<>> &masks,
                   std::map<std::string, CallScalar, std::less<>> &scalars,
                   const std::string &method)
-        : inputs_(inputs), maps_(maps), scalars_(scalars), method_(method)
+        : inputs_(inputs), maps_(maps), masks_(masks), scalars_(scalars), method_(method)
     {
         vtable_.prepare_ctx = this;
         vtable_.require_input_slot = &cbRequireInputSlot;
@@ -101,11 +106,13 @@ public:
     {
         if (!key || !*key || bound == nullptr)
             return record(IR_NULL_POINTER, "require_input_slot: key/bound must not be null");
-        if (expectedKind != IR_PLUGIN_SLOT_BATCH)
+        if (expectedKind != IR_PLUGIN_SLOT_BATCH &&
+            expectedKind != IR_PLUGIN_SLOT_DOUBLE_MAP &&
+            expectedKind != IR_PLUGIN_SLOT_BYTE_MASK)
             return record(IR_UNSUPPORTED,
                           std::string("require_input_slot: input slot kind ") +
                               std::to_string(expectedKind) +
-                              " is not supported by the standalone host (batch only)");
+                              " is not supported by the standalone host");
         auto it = inputs_.find(key);
         if (it == inputs_.end()) {
             *bound = 0;
@@ -115,6 +122,10 @@ public:
                                   "' was not provided");
             return IR_OK;
         }
+        if (it->second.view.slot_kind != expectedKind)
+            return record(IR_BAD_ARGUMENT,
+                          std::string("require_input_slot: input '") + key +
+                              "' was provided with a different slot kind");
         if (it->second.input == nullptr)
             return record(IR_BAD_ARGUMENT, "require_input_slot: duplicate input key");
         if (!declaredInputs_.emplace(key, true).second)
@@ -127,27 +138,19 @@ public:
     {
         if (!key || !*key || bound == nullptr)
             return record(IR_NULL_POINTER, "bind_output_slot: key/bound must not be null");
-        if (slotKind == IR_PLUGIN_SLOT_BYTE_MASK) {
-            // Byte-mask outputs are not implemented by this host version: an *optional* mask is
-            // left unbound (the plugin must skip it), a required one is rejected explicitly.
-            if (required == 0) {
-                *bound = 0;
-                return IR_OK;
-            }
-            return record(IR_UNSUPPORTED,
-                          std::string("bind_output_slot: required byte_mask output '") + key +
-                              "' is not implemented by the standalone host");
-        }
-        if (slotKind != IR_PLUGIN_SLOT_DOUBLE_MAP)
+        if (slotKind != IR_PLUGIN_SLOT_DOUBLE_MAP && slotKind != IR_PLUGIN_SLOT_BYTE_MASK)
             return record(IR_BAD_ARGUMENT,
                           std::string("bind_output_slot: slot kind ") + std::to_string(slotKind) +
-                              " is not a supported output (double_map only)");
-        auto it = maps_.find(key);
-        if (it == maps_.end()) {
+                              " is not a supported output (double_map / byte_mask)");
+        const bool isMask = slotKind == IR_PLUGIN_SLOT_BYTE_MASK;
+        const bool present = isMask ? masks_.find(key) != masks_.end()
+                                    : maps_.find(key) != maps_.end();
+        if (!present) {
             *bound = 0;
             if (required != 0)
                 return record(IR_BAD_ARGUMENT,
-                              std::string("bind_output_slot: required output '") + key +
+                              std::string("bind_output_slot: required ") +
+                                  (isMask ? "byte_mask" : "double_map") + " output '" + key +
                                   "' has no caller buffer");
             return IR_OK;
         }
@@ -232,6 +235,7 @@ private:
 
     std::map<std::string, CallInput, std::less<>> &inputs_;
     std::map<std::string, CallMap, std::less<>> &maps_;
+    std::map<std::string, CallMask, std::less<>> &masks_;
     std::map<std::string, CallScalar, std::less<>> &scalars_;
     const std::string &method_;
     std::map<std::string, bool> declaredInputs_;
@@ -289,9 +293,11 @@ class ExecuteBridge {
 public:
     ExecuteBridge(std::map<std::string, CallInput, std::less<>> &inputs,
                   std::map<std::string, CallMap, std::less<>> &maps,
+                  std::map<std::string, CallMask, std::less<>> &masks,
                   std::map<std::string, CallScalar, std::less<>> &scalars,
                   const IRMetricHostRunOptions &options, uint64_t budget)
-        : inputs_(inputs), maps_(maps), scalars_(scalars), options_(options), budget_(budget)
+        : inputs_(inputs), maps_(maps), masks_(masks), scalars_(scalars), options_(options),
+          budget_(budget)
     {
         vtable_.host_ctx = this;
         vtable_.has_slot = &cbHasSlot;
@@ -315,6 +321,10 @@ public:
     {
         return emitted_.find(suffix) != emitted_.end();
     }
+    bool hasAllocatedMask(const std::string &key) const noexcept
+    {
+        return scratchMasks_.find(key) != scratchMasks_.end();
+    }
 
     /* Copies scratch into the caller buffers; called only after a fully successful execute. */
     void publish(IRMetricHostRunResult &result) noexcept
@@ -327,12 +337,21 @@ public:
                                 static_cast<size_t>(it->second.map->height);
             std::memcpy(it->second.map->data, buffer.data(), pixels * sizeof(double));
         }
+        for (auto &[key, buffer] : scratchMasks_) {
+            auto it = masks_.find(key);
+            if (it == masks_.end() || it->second.mask == nullptr || it->second.mask->data == nullptr)
+                continue;
+            const auto pixels = static_cast<size_t>(it->second.mask->width) *
+                                static_cast<size_t>(it->second.mask->height);
+            std::memcpy(it->second.mask->data, buffer.data(), pixels);
+        }
         for (const auto &[suffix, value] : emitted_) {
             auto it = scalars_.find(suffix);
             if (it != scalars_.end() && it->second.scalar != nullptr)
                 it->second.scalar->value = value;
         }
         result.maps_written = static_cast<uint32_t>(scratch_.size());
+        result.masks_written = static_cast<uint32_t>(scratchMasks_.size());
         result.scalars_written = static_cast<uint32_t>(emitted_.size());
         result.bytes_used = bytesUsed_;
     }
@@ -408,6 +427,36 @@ private:
         return IR_OK;
     }
 
+    int32_t allocByteMask(const char *key, int32_t width, int32_t height, uint8_t **out)
+    {
+        if (cancelled())
+            return record(IR_CANCELLED, "cancelled");
+        if (!key || !out)
+            return record(IR_NULL_POINTER, "alloc_byte_mask: key/out must not be null");
+        *out = nullptr;
+        auto it = masks_.find(key);
+        if (it == masks_.end() || !it->second.mask)
+            return record(IR_BAD_ARGUMENT, std::string("alloc_byte_mask: unbound output '") + key + "'");
+        if (width <= 0 || height <= 0)
+            return record(IR_BAD_ARGUMENT, "alloc_byte_mask: width/height must be positive");
+        if (width != it->second.mask->width || height != it->second.mask->height)
+            return record(IR_BAD_ARGUMENT,
+                          std::string("alloc_byte_mask: '") + key +
+                              "' geometry does not match the caller buffer");
+        if (scratchMasks_.find(key) != scratchMasks_.end())
+            return record(IR_BAD_ARGUMENT, std::string("alloc_byte_mask: '") + key +
+                                               "' was already allocated in this call");
+        uint64_t bytes = 0;
+        if (!checkedMul(static_cast<uint64_t>(width), static_cast<uint64_t>(height), bytes))
+            return record(IR_BAD_ARGUMENT, "alloc_byte_mask: size overflow");
+        if (bytes > budget_ || bytesUsed_ > budget_ - bytes)
+            return record(IR_BAD_ARGUMENT, "alloc_byte_mask: output budget exceeded");
+        scratchMasks_.emplace(key, std::vector<uint8_t>(static_cast<size_t>(bytes), 0));
+        bytesUsed_ += bytes;
+        *out = scratchMasks_[key].data();
+        return IR_OK;
+    }
+
     int32_t emitScalar(const char *suffix, double value)
     {
         if (cancelled())
@@ -432,10 +481,12 @@ private:
 
     std::map<std::string, CallInput, std::less<>> &inputs_;
     std::map<std::string, CallMap, std::less<>> &maps_;
+    std::map<std::string, CallMask, std::less<>> &masks_;
     std::map<std::string, CallScalar, std::less<>> &scalars_;
     const IRMetricHostRunOptions &options_;
     uint64_t budget_{0};
     std::map<std::string, std::vector<double>, std::less<>> scratch_;
+    std::map<std::string, std::vector<uint8_t>, std::less<>> scratchMasks_;
     std::map<std::string, double, std::less<>> emitted_;
     uint64_t bytesUsed_{0};
     int32_t firstError_{IR_OK};
@@ -483,9 +534,18 @@ int32_t cbAllocDoubleMap(void *ctx, const char *key, int32_t w, int32_t h,
     }
 }
 
-int32_t cbAllocByteMask(void *, const char *, int32_t, int32_t, uint8_t **) noexcept
+int32_t cbAllocByteMask(void *ctx, const char *key, int32_t w, int32_t h,
+                        uint8_t **out) noexcept
 {
-    return IR_UNSUPPORTED;
+    if (!ctx)
+        return IR_NULL_POINTER;
+    auto *bridge = static_cast<ExecuteBridge *>(ctx);
+    try {
+        return bridge->allocByteMask(key, w, h, out);
+    } catch (...) {
+        bridge->recordCode(IR_COMPUTATION_FAILED);
+        return IR_COMPUTATION_FAILED;
+    }
 }
 
 int32_t cbEmitScalar(void *ctx, const char *suffix, double value) noexcept
@@ -535,63 +595,106 @@ int32_t validateInputView(const IRMetricHostInput &input, IRGeometry geometry,
                           std::string &why)
 {
     const IRSlotView &view = input.view;
-    if (view.slot_kind != IR_PLUGIN_SLOT_BATCH) {
-        why = "input slot kind is not supported by the standalone host (batch only)";
-        return IR_UNSUPPORTED;
-    }
-    // Packed RAW batches: U16 and U32 are the two wire formats Recipe v2 also accepts.
-    uint64_t elementBytes = 0;
-    switch (view.array.data_type) {
-    case IR_TYPE_U16: elementBytes = sizeof(uint16_t); break;
-    case IR_TYPE_U32: elementBytes = sizeof(uint32_t); break;
-    default:
-        why = "only U16/U32 packed batch inputs are supported by the standalone host";
-        return IR_UNSUPPORTED;
+    if (view.opaque_data != nullptr || view.opaque_byte_size != 0) {
+        why = "inputs must not carry opaque_data";
+        return IR_BAD_ARGUMENT;
     }
     if (view.array.data == nullptr) {
         why = "input array data is null";
         return IR_BAD_ARGUMENT;
     }
-    if (reinterpret_cast<uintptr_t>(view.array.data) % elementBytes != 0) {
-        why = std::string("input array data is not aligned for ") +
-              (view.array.data_type == IR_TYPE_U16 ? "U16" : "U32");
+    if (view.array.width <= 0 || view.array.height <= 0) {
+        why = "input width and height must be positive";
         return IR_BAD_ARGUMENT;
     }
-    if (view.array.width <= 0 || view.array.height <= 0 || view.array.frames <= 0) {
-        why = "input geometry/frames must be positive";
+
+    if (view.slot_kind == IR_PLUGIN_SLOT_BATCH) {
+        if (view.array.width != geometry.width || view.array.height != geometry.height) {
+            why = "input geometry does not match the run geometry";
+            return IR_BAD_ARGUMENT;
+        }
+        // Packed RAW batches: U16 and U32 are the two wire formats Recipe v2 also accepts.
+        uint64_t elementBytes = 0;
+        switch (view.array.data_type) {
+        case IR_TYPE_U16: elementBytes = sizeof(uint16_t); break;
+        case IR_TYPE_U32: elementBytes = sizeof(uint32_t); break;
+        default:
+            why = "only U16/U32 packed batch inputs are supported by the standalone host";
+            return IR_UNSUPPORTED;
+        }
+        if (reinterpret_cast<uintptr_t>(view.array.data) % elementBytes != 0) {
+            why = std::string("input array data is not aligned for ") +
+                  (view.array.data_type == IR_TYPE_U16 ? "U16" : "U32");
+            return IR_BAD_ARGUMENT;
+        }
+        if (view.array.frames <= 0) {
+            why = "input frames must be positive";
+            return IR_BAD_ARGUMENT;
+        }
+        const int32_t maxBits = view.array.data_type == IR_TYPE_U16 ? 16 : 32;
+        if (view.valid_bits < 0 || view.valid_bits > maxBits) {
+            why = "input valid_bits must be within 0.." + std::to_string(maxBits);
+            return IR_BAD_ARGUMENT;
+        }
+        if (view.stamps == nullptr) {
+            why = "input stamps must not be null (frame metadata is borrowed)";
+            return IR_BAD_ARGUMENT;
+        }
+        if (input.stamp_capacity < view.array.frames) {
+            why = "input stamp_capacity is smaller than frames";
+            return IR_BAD_ARGUMENT;
+        }
+        uint64_t count = 0;
+        if (!checkedMul(static_cast<uint64_t>(view.array.width),
+                        static_cast<uint64_t>(view.array.height), count) ||
+            !checkedMul(count, static_cast<uint64_t>(view.array.frames), count) ||
+            !checkedMul(count, elementBytes, count) || view.array.byte_size < count) {
+            why = "input byte_size is smaller than frames*width*height*element_size";
+            return IR_BAD_ARGUMENT;
+        }
+        return IR_OK;
+    }
+
+    // Derived arrays follow Recipe v2 semantics: one frame, no valid_bits, no stamps, no opaque.
+    if (view.array.frames != 1 || view.valid_bits != 0 || view.stamps != nullptr ||
+        input.stamp_capacity != 0) {
+        why = "derived inputs must use frames=1, valid_bits=0 and no stamps";
         return IR_BAD_ARGUMENT;
     }
-    if (view.array.width != geometry.width || view.array.height != geometry.height) {
-        why = "input geometry does not match the run geometry";
-        return IR_BAD_ARGUMENT;
+    if (view.slot_kind == IR_PLUGIN_SLOT_DOUBLE_MAP) {
+        if (view.array.data_type != IR_TYPE_F64) {
+            why = "double_map inputs must use IR_TYPE_F64";
+            return IR_UNSUPPORTED;
+        }
+        if (reinterpret_cast<uintptr_t>(view.array.data) % alignof(double) != 0) {
+            why = "double_map input data is not aligned for F64";
+            return IR_BAD_ARGUMENT;
+        }
+        uint64_t bytes = 0;
+        if (!checkedMul(static_cast<uint64_t>(view.array.width),
+                        static_cast<uint64_t>(view.array.height), bytes) ||
+            !checkedMul(bytes, sizeof(double), bytes) || view.array.byte_size < bytes) {
+            why = "double_map byte_size is smaller than width*height*8";
+            return IR_BAD_ARGUMENT;
+        }
+        return IR_OK;
     }
-    // valid_bits is the effective raw code width: it may not exceed the element width.
-    const int32_t maxBits = view.array.data_type == IR_TYPE_U16 ? 16 : 32;
-    if (view.valid_bits < 0 || view.valid_bits > maxBits) {
-        why = "input valid_bits must be within 0.." + std::to_string(maxBits);
-        return IR_BAD_ARGUMENT;
+    if (view.slot_kind == IR_PLUGIN_SLOT_BYTE_MASK) {
+        if (view.array.data_type != IR_TYPE_U8) {
+            why = "byte_mask inputs must use IR_TYPE_U8";
+            return IR_UNSUPPORTED;
+        }
+        uint64_t bytes = 0;
+        if (!checkedMul(static_cast<uint64_t>(view.array.width),
+                        static_cast<uint64_t>(view.array.height), bytes) ||
+            view.array.byte_size < bytes) {
+            why = "byte_mask byte_size is smaller than width*height";
+            return IR_BAD_ARGUMENT;
+        }
+        return IR_OK;
     }
-    if (view.stamps == nullptr) {
-        why = "input stamps must not be null (frame metadata is borrowed)";
-        return IR_BAD_ARGUMENT;
-    }
-    if (input.stamp_capacity < view.array.frames) {
-        why = "input stamp_capacity is smaller than frames";
-        return IR_BAD_ARGUMENT;
-    }
-    if (view.opaque_data != nullptr || view.opaque_byte_size != 0) {
-        why = "batch inputs must not carry opaque_data";
-        return IR_BAD_ARGUMENT;
-    }
-    uint64_t count = 0;
-    if (!checkedMul(static_cast<uint64_t>(view.array.width),
-                    static_cast<uint64_t>(view.array.height), count) ||
-        !checkedMul(count, static_cast<uint64_t>(view.array.frames), count) ||
-        !checkedMul(count, elementBytes, count) || view.array.byte_size < count) {
-        why = "input byte_size is smaller than frames*width*height*element_size";
-        return IR_BAD_ARGUMENT;
-    }
-    return IR_OK;
+    why = "input slot kind is not supported by the standalone host";
+    return IR_UNSUPPORTED;
 }
 
 bool rangesOverlap(const void *a, uint64_t aBytes, const void *b, uint64_t bBytes) noexcept
@@ -653,7 +756,7 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
                                  "IRMetricHostRunResult.struct_size is too small");
         // Counters are initialised before any other failure so a failed call can never report a
         // previous success.
-        *result = IRMetricHostRunResult{result->struct_size, 0, 0, 0};
+        *result = IRMetricHostRunResult{result->struct_size, 0, 0, 0, 0};
 
         if (host == nullptr || options == nullptr)
             throw ir::api::Error(IR_NULL_POINTER, "host/options must not be null");
@@ -666,6 +769,8 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
             throw ir::api::Error(IR_BAD_ARGUMENT, "inputs is null but input_count != 0");
         if (options->maps == nullptr && options->map_capacity != 0)
             throw ir::api::Error(IR_BAD_ARGUMENT, "maps is null but map_capacity != 0");
+        if (options->masks == nullptr && options->mask_capacity != 0)
+            throw ir::api::Error(IR_BAD_ARGUMENT, "masks is null but mask_capacity != 0");
         if (options->scalars == nullptr && options->scalar_capacity != 0)
             throw ir::api::Error(IR_BAD_ARGUMENT, "scalars is null but scalar_capacity != 0");
         if (options->geometry.width <= 0 || options->geometry.height <= 0)
@@ -724,6 +829,30 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
                                      std::string("duplicate output buffer key: ") + map.io_key);
             mapRanges.emplace_back(map.data, bytes);
         }
+        std::map<std::string, CallMask, std::less<>> masks;
+        std::vector<std::pair<const void *, uint64_t>> maskRanges;
+        maskRanges.reserve(options->mask_capacity);
+        for (uint32_t i = 0; i < options->mask_capacity; ++i) {
+            IRMetricHostMask &mask = options->masks[i];
+            if (mask.io_key == nullptr || mask.io_key[0] == '\0' || mask.data == nullptr ||
+                mask.width <= 0 || mask.height <= 0)
+                throw ir::api::Error(IR_BAD_ARGUMENT, "output mask entry is invalid");
+            uint64_t bytes = 0;
+            if (!checkedMul(static_cast<uint64_t>(mask.width),
+                            static_cast<uint64_t>(mask.height), bytes))
+                throw ir::api::Error(IR_BAD_ARGUMENT,
+                                     std::string("output mask '") + mask.io_key +
+                                         "' size overflows");
+            if (mask.byte_capacity < bytes)
+                throw ir::api::Error(IR_BAD_ARGUMENT,
+                                     std::string("output mask '") + mask.io_key +
+                                         "' byte_capacity is smaller than width*height");
+            if (!masks.emplace(mask.io_key, CallMask{&mask}).second)
+                throw ir::api::Error(IR_BAD_ARGUMENT,
+                                     std::string("duplicate output mask key: ") + mask.io_key);
+            maskRanges.emplace_back(mask.data, bytes);
+        }
+
         // Every write range (map data, scalar cells) must be disjoint from every other write
         // range and from all host-visible protected memory: the run/options/result structs, the
         // caller's input/map/scalar arrays, input frame data and the borrowed stamps. Otherwise a
@@ -760,6 +889,7 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
                                              sizeof(IRFrameStamp));
         }
         std::vector<std::pair<const void *, uint64_t>> writeRanges = mapRanges;
+        writeRanges.insert(writeRanges.end(), maskRanges.begin(), maskRanges.end());
         for (uint32_t i = 0; i < options->scalar_capacity; ++i)
             writeRanges.emplace_back(&options->scalars[i].value, sizeof(double));
 
@@ -794,7 +924,7 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
                 ? std::string(options->params_json)
                 : std::string("{}");
 
-        PrepareBridge prepare(inputs, maps, scalars, method);
+        PrepareBridge prepare(inputs, maps, masks, scalars, method);
         char pluginErr[1024]{};
         int32_t status = IR_COMPUTATION_FAILED;
         try {
@@ -834,10 +964,21 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
                 throw ir::api::Error(IR_BAD_ARGUMENT, "output buffers exceed max_bytes");
             totalBytes += bytes;
         }
+        for (const auto &[key, entry] : masks) {
+            (void)key;
+            if (entry.mask == nullptr)
+                continue;
+            uint64_t bytes = 0;
+            if (!checkedMul(static_cast<uint64_t>(entry.mask->width),
+                            static_cast<uint64_t>(entry.mask->height), bytes) ||
+                totalBytes > std::numeric_limits<uint64_t>::max() - bytes)
+                throw ir::api::Error(IR_BAD_ARGUMENT, "output buffers exceed max_bytes");
+            totalBytes += bytes;
+        }
         if (totalBytes > budget)
             throw ir::api::Error(IR_BAD_ARGUMENT, "output buffers exceed max_bytes");
 
-        ExecuteBridge execute(inputs, maps, scalars, *options, budget);
+        ExecuteBridge execute(inputs, maps, masks, scalars, *options, budget);
         pluginErr[0] = '\0';
         status = IR_COMPUTATION_FAILED;
         try {
@@ -869,6 +1010,13 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
             if (!execute.hasAllocated(key))
                 throw ir::api::Error(IR_COMPUTATION_FAILED,
                                      std::string("plugin did not allocate bound output '") + key +
+                                         "'");
+        }
+        for (const auto &[key, entry] : masks) {
+            (void)entry;
+            if (!execute.hasAllocatedMask(key))
+                throw ir::api::Error(IR_COMPUTATION_FAILED,
+                                     std::string("plugin did not allocate bound mask '") + key +
                                          "'");
         }
         for (const auto &[suffix, _] : prepare.declaredScalars()) {

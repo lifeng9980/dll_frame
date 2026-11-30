@@ -61,6 +61,7 @@ IR_ALIGN_PROBE(IRMetricHostOptions)
 IR_ALIGN_PROBE(IRMetricHostInput)
 IR_ALIGN_PROBE(IRMetricHostMap)
 IR_ALIGN_PROBE(IRMetricHostScalar)
+IR_ALIGN_PROBE(IRMetricHostMask)
 IR_ALIGN_PROBE(IRMetricHostRunOptions)
 IR_ALIGN_PROBE(IRMetricHostRunResult)
 #undef IR_ALIGN_PROBE
@@ -287,6 +288,13 @@ static void irAbiDump(int layout)
     IR_FIELD(IRMetricHostScalar, unit);
     IR_FIELD(IRMetricHostScalar, value);
     irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostMask", sizeof(IRMetricHostMask), IR_ALIGNOF(IRMetricHostMask));
+    IR_FIELD(IRMetricHostMask, io_key);
+    IR_FIELD(IRMetricHostMask, data);
+    IR_FIELD(IRMetricHostMask, width);
+    IR_FIELD(IRMetricHostMask, height);
+    IR_FIELD(IRMetricHostMask, byte_capacity);
+    irAbiEndStruct();
     irAbiBeginStruct("IRMetricHostRunOptions", sizeof(IRMetricHostRunOptions), IR_ALIGNOF(IRMetricHostRunOptions));
     IR_FIELD(IRMetricHostRunOptions, struct_size);
     IR_FIELD(IRMetricHostRunOptions, method_name);
@@ -296,6 +304,8 @@ static void irAbiDump(int layout)
     IR_FIELD(IRMetricHostRunOptions, input_count);
     IR_FIELD(IRMetricHostRunOptions, maps);
     IR_FIELD(IRMetricHostRunOptions, map_capacity);
+    IR_FIELD(IRMetricHostRunOptions, masks);
+    IR_FIELD(IRMetricHostRunOptions, mask_capacity);
     IR_FIELD(IRMetricHostRunOptions, scalars);
     IR_FIELD(IRMetricHostRunOptions, scalar_capacity);
     IR_FIELD(IRMetricHostRunOptions, max_bytes);
@@ -305,6 +315,7 @@ static void irAbiDump(int layout)
     irAbiBeginStruct("IRMetricHostRunResult", sizeof(IRMetricHostRunResult), IR_ALIGNOF(IRMetricHostRunResult));
     IR_FIELD(IRMetricHostRunResult, struct_size);
     IR_FIELD(IRMetricHostRunResult, maps_written);
+    IR_FIELD(IRMetricHostRunResult, masks_written);
     IR_FIELD(IRMetricHostRunResult, scalars_written);
     IR_FIELD(IRMetricHostRunResult, bytes_used);
     irAbiEndStruct();

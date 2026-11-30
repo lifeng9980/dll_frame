@@ -221,11 +221,11 @@ void testMetricHostNoRecipe(const fs::path &srcPluginDir, const fs::path &meanPl
     // Re-running after a rejection on the same host must still work (no sticky failure state).
     CHECK(IR_MetricHostRun(host, &wideRun, &result, err, sizeof err) == IR_OK);
 
-    // Non-batch input kinds are not implemented by this host version.
+    // A double_map input is supported, but this view is malformed (frames/valid_bits/stamps).
     IRMetricHostInput mapInput{};
     makeInput(mapInput, IR_PLUGIN_SLOT_DOUBLE_MAP, IR_TYPE_F64, pixels, sizeof pixels, 1);
     IRMetricHostRunOptions mapRun = makeRun(&mapInput, 1, nullptr, 0, &scalar, 1);
-    CHECK(IR_MetricHostRun(host, &mapRun, &result, err, sizeof err) == IR_UNSUPPORTED);
+    CHECK(IR_MetricHostRun(host, &mapRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
 
     // Synchronous cancel -> IR_CANCELLED and caller buffers untouched.
     scalar.value = 12345.0;
@@ -525,6 +525,112 @@ void testMetricHostBoundaries(const fs::path &srcPluginDir, const fs::path &mean
     IR_MetricHostClose(goodHost);
 }
 
+/* Derived (double_map / byte_mask) borrowed inputs and named byte-mask outputs, in one call:
+ * map+mask in, map+mask+scalar out. Mirrors Recipe v2's slot semantics (frames=1, no bits/stamps). */
+void testMetricHostDerivedIo(const fs::path &srcPluginDir)
+{
+    char err[1024]{};
+    const std::string goodPath = utf8(srcPluginDir / pluginFilename("ir_test_plugin_good"));
+    IRMetricHostOptions options{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                goodPath.c_str()};
+    IRMetricHost *host = nullptr;
+    CHECK(IR_MetricHostOpen(&options, &host, err, sizeof err) == IR_OK);
+
+    double inMap[4] = {1.0, 2.0, 3.0, 4.0};
+    uint8_t inMask[4] = {1, 0, 1, 0};
+    IRMetricHostInput inputs[2]{};
+    inputs[0].struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+    inputs[0].io_key = "in_map";
+    inputs[0].view.slot_kind = IR_PLUGIN_SLOT_DOUBLE_MAP;
+    inputs[0].view.array = IRArrayView{inMap, sizeof inMap, IR_TYPE_F64, 2, 2, 1};
+    inputs[1].struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+    inputs[1].io_key = "in_mask";
+    inputs[1].view.slot_kind = IR_PLUGIN_SLOT_BYTE_MASK;
+    inputs[1].view.array = IRArrayView{inMask, sizeof inMask, IR_TYPE_U8, 2, 2, 1};
+
+    double outMapData[4] = {999.0, 999.0, 999.0, 999.0};
+    uint8_t outMaskData[4] = {9, 9, 9, 9};
+    IRMetricHostMap outMap{"out_map", outMapData, 2, 2, sizeof outMapData};
+    IRMetricHostMask outMask{"out_mask", outMaskData, 2, 2, sizeof outMaskData};
+    IRMetricHostScalar sum{".sum", "DN", 12345.0};
+    IRMetricHostRunOptions run{};
+    run.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    run.method_name = "plugin:test.mixed_io";
+    run.params_json = "{}";
+    run.geometry = IRGeometry{2, 2, 0};
+    run.inputs = inputs;
+    run.input_count = 2;
+    run.maps = &outMap;
+    run.map_capacity = 1;
+    run.masks = &outMask;
+    run.mask_capacity = 1;
+    run.scalars = &sum;
+    run.scalar_capacity = 1;
+    IRMetricHostRunResult result{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0, 0};
+
+    CHECK(IR_MetricHostRun(host, &run, &result, err, sizeof err) == IR_OK);
+    CHECK(result.maps_written == 1 && result.masks_written == 1 && result.scalars_written == 1);
+    CHECK(result.bytes_used == 4 * sizeof(double) + 4);
+    CHECK(outMapData[0] == 12.0 && outMapData[1] == 4.0 && outMapData[2] == 16.0 &&
+          outMapData[3] == 8.0);
+    CHECK(outMaskData[0] == 1 && outMaskData[1] == 0 && outMaskData[2] == 1 &&
+          outMaskData[3] == 0);
+    CHECK(sum.value == 40.0);
+
+    // Total budget covers map + mask and is checked before execute (sentinels stay).
+    IRMetricHostRunOptions budget = run;
+    budget.max_bytes = 35;
+    result = IRMetricHostRunResult{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0, 0};
+    sum.value = 12345.0;
+    for (double &v : outMapData) v = 999.0;
+    for (uint8_t &v : outMaskData) v = 9;
+    CHECK(IR_MetricHostRun(host, &budget, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && result.masks_written == 0 && result.scalars_written == 0);
+    CHECK(outMapData[0] == 999.0 && outMaskData[0] == 9 && sum.value == 12345.0);
+
+    // Mask capacity is validated before execute.
+    IRMetricHostMask shortMask{"out_mask", outMaskData, 2, 2, 3};
+    IRMetricHostRunOptions shortMaskRun = run;
+    shortMaskRun.masks = &shortMask;
+    CHECK(IR_MetricHostRun(host, &shortMaskRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Mask and map outputs sharing one memory range are rejected (no interleaved publish).
+    IRMetricHostMask aliased{"out_mask", reinterpret_cast<uint8_t *>(outMapData), 2, 2,
+                             sizeof outMapData};
+    IRMetricHostRunOptions aliasedRun = run;
+    aliasedRun.masks = &aliased;
+    CHECK(IR_MetricHostRun(host, &aliasedRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // The same double_map input contract already works with the existing map_add plugin.
+    double mapIn2[4] = {1.0, 2.0, 3.0, 4.0};
+    IRMetricHostInput mapOnly{};
+    mapOnly.struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+    mapOnly.io_key = "in_map";
+    mapOnly.view.slot_kind = IR_PLUGIN_SLOT_DOUBLE_MAP;
+    mapOnly.view.array = IRArrayView{mapIn2, sizeof mapIn2, IR_TYPE_F64, 2, 2, 1};
+    double mapAddOut[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap mapAddBuffer{"out_map", mapAddOut, 2, 2, sizeof mapAddOut};
+    IRMetricHostScalar meanOut{".mean_out", "DN", 12345.0};
+    IRMetricHostRunOptions mapAdd{};
+    mapAdd.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    mapAdd.method_name = "plugin:test.map_add";
+    mapAdd.params_json = "{}";
+    mapAdd.geometry = IRGeometry{2, 2, 0};
+    mapAdd.inputs = &mapOnly;
+    mapAdd.input_count = 1;
+    mapAdd.maps = &mapAddBuffer;
+    mapAdd.map_capacity = 1;
+    mapAdd.scalars = &meanOut;
+    mapAdd.scalar_capacity = 1;
+    // Derived maps can have their own geometry, as in the existing Recipe adapter.
+    mapAdd.geometry = IRGeometry{4, 4, 16};
+    CHECK(IR_MetricHostRun(host, &mapAdd, &result, err, sizeof err) == IR_OK);
+    CHECK(mapAddOut[0] == 11.0 && mapAddOut[3] == 14.0);
+    CHECK(std::abs(meanOut.value - 12.5) < 1e-12);
+
+    IR_MetricHostClose(host);
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -550,6 +656,7 @@ int main(int argc, char **argv)
     CHECK(fs::is_regular_file(meanPlugin));
     testMetricHostNoRecipe(srcPluginDir, meanPlugin);
     testMetricHostBoundaries(srcPluginDir, meanPlugin);
+    testMetricHostDerivedIo(srcPluginDir);
 
     // Chinese + spaces directory to verify UTF-8 path handling across Windows & Linux.
     TempDirGuard root("\xE6\xB5\x8B\xE8\xAF\x95 \xE6\x8F\x92\xE4\xBB\xB6 \xE7\x9B\xAE\xE5\xBD\x95");

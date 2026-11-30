@@ -6,9 +6,10 @@
  *
  * Scope of this ABI version: load one explicit plugin library (UTF-8 path), then run one
  * already-declared method with a typed packed RAW frame batch (IR_TYPE_U16 or IR_TYPE_U32)
- * borrowed through IRSlotView. Outputs are named: double maps and scalars. Byte-mask outputs and
- * non-batch inputs (double map / byte mask / drift context) are deliberately NOT implemented yet
- * and are rejected with IR_UNSUPPORTED instead of being silently approximated.
+ * borrowed through IRSlotView. Outputs are named: double maps, byte masks and scalars. Inputs may
+ * be borrowed packed RAW batches (U16/U32), double maps (F64) or byte masks (U8); drift-context
+ * inputs are deliberately NOT implemented yet and are rejected with IR_UNSUPPORTED instead of
+ * being silently approximated.
  *
  * Design rules:
  * - Every export is exception-safe: C++ exceptions never cross the extern "C" boundary and the
@@ -62,13 +63,12 @@ typedef struct IRMetricHostOptions {
     const char *plugin_utf8_path; /* one plugin library file (UTF-8, file, not directory) */
 } IRMetricHostOptions;
 
-/* One borrowed input slot. Only IR_PLUGIN_SLOT_BATCH with IR_TYPE_U16 or IR_TYPE_U32 is supported
- * in this version; every other kind/type is rejected with IR_UNSUPPORTED (never approximated).
- * The view is validated before the plugin runs: data must be non-null and aligned for the element
- * size (2 or 4 bytes), width/height must equal the run geometry, frames must be positive,
- * valid_bits must be within 0..16 (U16) or 0..32 (U32), byte_size must cover
- * frames*width*height*element_size, stamps must be non-null with stamp_capacity >= frames, and
- * opaque_data/opaque_byte_size must be zero for batch inputs. */
+/* Borrowed packed batch (U16/U32), double map (F64) or byte mask (U8).
+ * data must be aligned and byte_size must cover the slot dimensions. A batch uses the run
+ * width/height and requires frames > 0, valid_bits within 0..16 (U16) or 0..32 (U32) and
+ * non-null stamps with stamp_capacity >= frames. Derived arrays use their own width/height,
+ * frames == 1, valid_bits == 0, no stamps and stamp_capacity == 0.
+ * opaque_data/opaque_byte_size must be zero for these inputs. */
 typedef struct IRMetricHostInput {
     int32_t struct_size;     /* sizeof(IRMetricHostInput) */
     const char *io_key;      /* plugin input key (e.g. "frames") */
@@ -88,6 +88,17 @@ typedef struct IRMetricHostMap {
     uint64_t byte_capacity;  /* bytes actually writable at data; must cover width*height*8 */
 } IRMetricHostMap;
 
+/* Caller-owned output buffer for one bound byte-mask output. data must be non-null (uint8_t),
+ * width/height must equal the geometry the plugin requests and byte_capacity must cover
+ * width*height bytes. Published only on success, under the same non-alias/budget rules as maps. */
+typedef struct IRMetricHostMask {
+    const char *io_key;      /* plugin output key */
+    uint8_t *data;           /* caller-owned, width*height bytes */
+    int32_t width;
+    int32_t height;
+    uint64_t byte_capacity;  /* bytes actually writable at data; must cover width*height */
+} IRMetricHostMask;
+
 /* Caller-owned named scalar output; io_key is the declared suffix (e.g. ".mean_dn").
  * unit is an optional expectation: when non-NULL it must equal the plugin's declared unit,
  * otherwise the call is rejected; NULL accepts whatever the plugin declared. */
@@ -106,6 +117,8 @@ typedef struct IRMetricHostRunOptions {
     uint32_t input_count;
     IRMetricHostMap *maps;   /* caller-owned array; may be NULL when map_capacity == 0 */
     uint32_t map_capacity;
+    IRMetricHostMask *masks; /* caller-owned array; may be NULL when mask_capacity == 0 */
+    uint32_t mask_capacity;
     IRMetricHostScalar *scalars;
     uint32_t scalar_capacity;
     uint64_t max_bytes;      /* 0 = host default; caps the total output scratch budget */
@@ -120,6 +133,7 @@ typedef struct IRMetricHostRunOptions {
 typedef struct IRMetricHostRunResult {
     int32_t struct_size;     /* sizeof(IRMetricHostRunResult) */
     uint32_t maps_written;
+    uint32_t masks_written;
     uint32_t scalars_written;
     uint64_t bytes_used;
 } IRMetricHostRunResult;
