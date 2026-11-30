@@ -1,3 +1,4 @@
+#include "IR_analysis.h"
 #include "IR_metric_host.h"
 #include "IR_recipe.h"
 #include "IR_station.h"
@@ -631,6 +632,89 @@ void testMetricHostDerivedIo(const fs::path &srcPluginDir)
     IR_MetricHostClose(host);
 }
 
+/* Drift-context input: only the exact v2 shape (const IRGjbDriftContext via opaque_data/size with
+ * an empty array/stamps/valid_bits view) is accepted; the borrowed bytes are read-only and must not
+ * be overwritten by any output. */
+void testMetricHostDriftContext(const fs::path &srcPluginDir)
+{
+    char err[1024]{};
+    const std::string goodPath = utf8(srcPluginDir / pluginFilename("ir_test_plugin_good"));
+    IRMetricHostOptions options{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                goodPath.c_str()};
+    IRMetricHost *host = nullptr;
+    CHECK(IR_MetricHostOpen(&options, &host, err, sizeof err) == IR_OK);
+
+    IRGjbDriftContext context{};
+    context.volts_per_count = 0.5;
+    context.burst_frame_count = 7;
+    context.noise_subtract_mode = 1;
+    context.noise_subtract_factor = 2.5;
+
+    IRMetricHostInput ctxInput{};
+    ctxInput.struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+    ctxInput.io_key = "ctx";
+    ctxInput.view.slot_kind = IR_PLUGIN_SLOT_DRIFT_CONTEXT;
+    ctxInput.view.opaque_data = &context;
+    ctxInput.view.opaque_byte_size = sizeof context;
+
+    double outMap[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap outMapBuffer{"out_map", outMap, 2, 2, sizeof outMap};
+    IRMetricHostScalar scalars[2] = {{".volts_per_count", "V/count", 12345.0},
+                                     {".burst_frames", "count", 12345.0}};
+    IRMetricHostRunOptions run{};
+    run.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+    run.method_name = "plugin:test.drift_io";
+    run.params_json = "{}";
+    run.geometry = IRGeometry{2, 2, 0};
+    run.inputs = &ctxInput;
+    run.input_count = 1;
+    run.maps = &outMapBuffer;
+    run.map_capacity = 1;
+    run.scalars = scalars;
+    run.scalar_capacity = 2;
+    IRMetricHostRunResult result{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0, 0};
+
+    CHECK(IR_MetricHostRun(host, &run, &result, err, sizeof err) == IR_OK);
+    CHECK(result.maps_written == 1 && result.masks_written == 0 && result.scalars_written == 2);
+    CHECK(outMap[0] == 0.0 && outMap[1] == 0.5 && outMap[2] == 1.0 && outMap[3] == 1.5);
+    CHECK(scalars[0].value == 0.5 && scalars[1].value == 7.0);
+
+    // Wrong opaque size -> rejected before execute, nothing published.
+    for (double &v : outMap) v = 999.0;
+    scalars[0].value = 12345.0;
+    IRMetricHostInput shortCtx = ctxInput;
+    shortCtx.view.opaque_byte_size = sizeof(context) - 1;
+    IRMetricHostRunOptions shortRun = run;
+    shortRun.inputs = &shortCtx;
+    CHECK(IR_MetricHostRun(host, &shortRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && result.scalars_written == 0);
+    CHECK(outMap[0] == 999.0 && scalars[0].value == 12345.0);
+
+    // Array/stamps shape leaking into a drift-context slot is rejected (type mismatch).
+    IRMetricHostInput arrayCtx = ctxInput;
+    arrayCtx.view.array.data = &context;
+    arrayCtx.view.array.byte_size = sizeof context;
+    IRMetricHostRunOptions arrayRun = run;
+    arrayRun.inputs = &arrayCtx;
+    CHECK(IR_MetricHostRun(host, &arrayRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Output must not overwrite the borrowed context bytes.
+    IRMetricHostMap aliased{"out_map", reinterpret_cast<double *>(&context), 2, 2,
+                            sizeof context};
+    IRMetricHostRunOptions aliasRun = run;
+    aliasRun.maps = &aliased;
+    CHECK(IR_MetricHostRun(host, &aliasRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(context.volts_per_count == 0.5 && context.burst_frame_count == 7);
+
+    // Re-running after the rejections still works (no sticky state, no partial publish).
+    for (double &v : outMap) v = 999.0;
+    scalars[0].value = 12345.0;
+    CHECK(IR_MetricHostRun(host, &run, &result, err, sizeof err) == IR_OK);
+    CHECK(outMap[1] == 0.5 && scalars[0].value == 0.5);
+
+    IR_MetricHostClose(host);
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -657,6 +741,7 @@ int main(int argc, char **argv)
     testMetricHostNoRecipe(srcPluginDir, meanPlugin);
     testMetricHostBoundaries(srcPluginDir, meanPlugin);
     testMetricHostDerivedIo(srcPluginDir);
+    testMetricHostDriftContext(srcPluginDir);
 
     // Chinese + spaces directory to verify UTF-8 path handling across Windows & Linux.
     TempDirGuard root("\xE6\xB5\x8B\xE8\xAF\x95 \xE6\x8F\x92\xE4\xBB\xB6 \xE7\x9B\xAE\xE5\xBD\x95");

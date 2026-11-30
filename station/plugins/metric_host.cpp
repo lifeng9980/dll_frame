@@ -1,6 +1,7 @@
 #include "IR_metric_host.h"
 
 #include "api_common.h"
+#include "IR_analysis.h"
 #include "plugin_loader.h"
 #include "utf8_path.h"
 
@@ -108,7 +109,8 @@ public:
             return record(IR_NULL_POINTER, "require_input_slot: key/bound must not be null");
         if (expectedKind != IR_PLUGIN_SLOT_BATCH &&
             expectedKind != IR_PLUGIN_SLOT_DOUBLE_MAP &&
-            expectedKind != IR_PLUGIN_SLOT_BYTE_MASK)
+            expectedKind != IR_PLUGIN_SLOT_BYTE_MASK &&
+            expectedKind != IR_PLUGIN_SLOT_DRIFT_CONTEXT)
             return record(IR_UNSUPPORTED,
                           std::string("require_input_slot: input slot kind ") +
                               std::to_string(expectedKind) +
@@ -595,6 +597,27 @@ int32_t validateInputView(const IRMetricHostInput &input, IRGeometry geometry,
                           std::string &why)
 {
     const IRSlotView &view = input.view;
+    if (view.slot_kind == IR_PLUGIN_SLOT_DRIFT_CONTEXT) {
+        // Exactly the shape Recipe v2 hands to plugins: an opaque const IRGjbDriftContext with an
+        // empty array/stamps/valid_bits view. Nothing else is accepted.
+        if (view.opaque_data == nullptr ||
+            view.opaque_byte_size != sizeof(IRGjbDriftContext)) {
+            why = "drift_context must carry exactly sizeof(IRGjbDriftContext) opaque bytes";
+            return IR_BAD_ARGUMENT;
+        }
+        if (reinterpret_cast<uintptr_t>(view.opaque_data) % alignof(IRGjbDriftContext) != 0) {
+            why = "drift_context opaque_data is not aligned for IRGjbDriftContext";
+            return IR_BAD_ARGUMENT;
+        }
+        if (view.array.data != nullptr || view.array.byte_size != 0 || view.array.data_type != 0 ||
+            view.array.width != 0 || view.array.height != 0 || view.array.frames != 0 ||
+            view.valid_bits != 0 || view.stamps != nullptr || input.stamp_capacity != 0) {
+            why = "drift_context must not carry array data, stamps or valid_bits";
+            return IR_BAD_ARGUMENT;
+        }
+        return IR_OK;
+    }
+
     if (view.opaque_data != nullptr || view.opaque_byte_size != 0) {
         why = "inputs must not carry opaque_data";
         return IR_BAD_ARGUMENT;
@@ -887,6 +910,9 @@ int32_t IR_MetricHostRun(IRMetricHost *host, const IRMetricHostRunOptions *optio
             protectedRanges.emplace_back(input.view.stamps,
                                          static_cast<uint64_t>(input.view.array.frames) *
                                              sizeof(IRFrameStamp));
+            if (input.view.opaque_data != nullptr)
+                protectedRanges.emplace_back(input.view.opaque_data,
+                                             static_cast<uint64_t>(input.view.opaque_byte_size));
         }
         std::vector<std::pair<const void *, uint64_t>> writeRanges = mapRanges;
         writeRanges.insert(writeRanges.end(), maskRanges.begin(), maskRanges.end());

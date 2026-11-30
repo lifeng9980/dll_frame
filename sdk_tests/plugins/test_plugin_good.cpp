@@ -1,4 +1,5 @@
 #include "IR_plugin_cxx.hpp"
+#include "IR_analysis.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -490,6 +491,55 @@ int32_t execMixedIo(const IRHostCallbacks *host, IRGeometry geometry, const char
     });
 }
 
+
+int32_t prepDriftIo(const IRPrepareCallbacks *prep, const char *, char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!prep || !prep->prepare_ctx)
+            return IR_NULL_POINTER;
+        int32_t bound = 0;
+        int32_t st = prep->require_input_slot(prep->prepare_ctx, "ctx",
+                                              IR_PLUGIN_SLOT_DRIFT_CONTEXT, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->bind_output_slot(prep->prepare_ctx, "out_map",
+                                    IR_PLUGIN_SLOT_DOUBLE_MAP, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->declare_scalar_output(prep->prepare_ctx, ".volts_per_count", "V/count");
+        if (st != IR_OK) return st;
+        return prep->declare_scalar_output(prep->prepare_ctx, ".burst_frames", "count");
+    });
+}
+
+int32_t execDriftIo(const IRHostCallbacks *host, IRGeometry geometry, const char *,
+                    char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!host || !host->host_ctx || !host->get_slot || !host->alloc_double_map ||
+            !host->emit_scalar)
+            return IR_NULL_POINTER;
+        IRSlotView ctxView{};
+        int32_t st = host->get_slot(host->host_ctx, "ctx", &ctxView);
+        if (st != IR_OK) return st;
+        if (ctxView.slot_kind != IR_PLUGIN_SLOT_DRIFT_CONTEXT ||
+            ctxView.opaque_data == nullptr ||
+            ctxView.opaque_byte_size != sizeof(IRGjbDriftContext))
+            return IR_BAD_ARGUMENT;
+        const auto *ctx = static_cast<const IRGjbDriftContext *>(ctxView.opaque_data);
+        double *out = nullptr;
+        st = host->alloc_double_map(host->host_ctx, "out_map", geometry.width,
+                                    geometry.height, &out);
+        if (st != IR_OK) return st;
+        const size_t count = static_cast<size_t>(geometry.width) *
+                             static_cast<size_t>(geometry.height);
+        for (size_t i = 0; i < count; ++i)
+            out[i] = ctx->volts_per_count * static_cast<double>(i);
+        st = host->emit_scalar(host->host_ctx, ".volts_per_count", ctx->volts_per_count);
+        if (st != IR_OK) return st;
+        return host->emit_scalar(host->host_ctx, ".burst_frames",
+                                 static_cast<double>(ctx->burst_frame_count));
+    });
+}
+
 const IRMetricPlugin kPlugins[]{
     {
         IR_PLUGIN_ABI_VERSION,
@@ -562,6 +612,14 @@ const IRMetricPlugin kPlugins[]{
         "in_map",
         prepMixedIo,
         execMixedIo
+    },
+    {
+        IR_PLUGIN_ABI_VERSION,
+        "ir.test.suite",
+        "plugin:test.drift_io",
+        "ctx",
+        prepDriftIo,
+        execDriftIo
     }
 };
 

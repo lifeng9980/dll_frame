@@ -7,9 +7,9 @@
  * Scope of this ABI version: load one explicit plugin library (UTF-8 path), then run one
  * already-declared method with a typed packed RAW frame batch (IR_TYPE_U16 or IR_TYPE_U32)
  * borrowed through IRSlotView. Outputs are named: double maps, byte masks and scalars. Inputs may
- * be borrowed packed RAW batches (U16/U32), double maps (F64) or byte masks (U8); drift-context
- * inputs are deliberately NOT implemented yet and are rejected with IR_UNSUPPORTED instead of
- * being silently approximated.
+ * be borrowed packed RAW batches (U16/U32), double maps (F64), byte masks (U8) or the v2 drift
+ * context (const IRGjbDriftContext through opaque_data/opaque_byte_size). Every unsupported shape
+ * is rejected with IR_UNSUPPORTED/IR_BAD_ARGUMENT instead of being approximated.
  *
  * Design rules:
  * - Every export is exception-safe: C++ exceptions never cross the extern "C" boundary and the
@@ -68,7 +68,8 @@ typedef struct IRMetricHostOptions {
  * width/height and requires frames > 0, valid_bits within 0..16 (U16) or 0..32 (U32) and
  * non-null stamps with stamp_capacity >= frames. Derived arrays use their own width/height,
  * frames == 1, valid_bits == 0, no stamps and stamp_capacity == 0.
- * opaque_data/opaque_byte_size must be zero for these inputs. */
+ * opaque_data/opaque_byte_size must be zero for these inputs. A drift context instead borrows
+ * one aligned const IRGjbDriftContext, with its exact size, empty array and no frame metadata. */
 typedef struct IRMetricHostInput {
     int32_t struct_size;     /* sizeof(IRMetricHostInput) */
     const char *io_key;      /* plugin input key (e.g. "frames") */

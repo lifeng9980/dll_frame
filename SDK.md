@@ -45,7 +45,7 @@ IR SDK 面向 Windows x64 与 Ubuntu 24.04 x86-64 使用同一份源码和公共
 | RAW16 / RAW32_LE 回放与 U16 实时采集 | 已验证（回放/队列/预览）；DirectShow 实机待验 | 源码支持（RAW16 / RAW32_LE 回放、U16 V4L2） | RAW32_LE 仅用于离线小端 U32 存储；不代表硬件支持某种 20-bit 传输编码；不做 RGB/YUV 转换 |
 | 仪器控制与虚拟工位 | TCP 虚拟工位与 DMM6500 USB/NI-VISA 真机二极管档读取已验证；IT6332A USB/NI-VISA 已实现协议与资源互斥并在离线校验/TCP 回归中通过（真机待验）；6 路 `com0com` HIL 为可选验收项 | 源码支持（Asio TCP/串口/PTY） | 覆盖 PCN7-LT/DCN1000/IT6332A/GWS STEN/DMM6500/0xCC 探测器/Modbus 制冷机 |
 | PCIe-1433 NI-IMAQ | 暂不支持（返回 `IR_UNSUPPORTED`） | 暂不支持 | 枚举编号 `IR_NI_IMAQ = 4` 已预留 |
-| 内置分析算子与外部插件 | 离线与小数组全通过（`<= 1e-8 DN`） | 源码支持 | 零 Qt/OpenCV；`IR_plugin_abi.h` 支持 `plugin:<ns>.<name>` 动态插件；`IR_metric_host.h` 提供 Recipe 之外的独立单次宿主（U16/U32 packed batch、F64 double map、U8 byte mask 借用输入 → 具名 map/mask/标量输出；drift context 输入显式 `IR_UNSUPPORTED`） |
+| 内置分析算子与外部插件 | 离线与小数组全通过（`<= 1e-8 DN`） | 源码支持 | 零 Qt/OpenCV；`IR_plugin_abi.h` 支持 `plugin:<ns>.<name>` 动态插件；`IR_metric_host.h` 提供 Recipe 之外的独立单次宿主（U16/U32 packed batch、F64 double map、U8 byte mask、v2 drift context 借用输入 → 具名 map/mask/标量输出） |
 
 - **标准差口径**：JSON 配方 `temporal_noise` 输出的 `temporal_noise_dn` 采用逐像元**样本标准差**（`sample_std = 1`，分母 `N - 1`）；GB/GJB 噪声图 `vn` 采用**总体标准差**（`sample_std = 0`，分母 `N`）。
 - **高位宽物理指标**：U32 通用图像算子可处理超过 65535 的 DN；当前 GB/GJB 配方指标仍使用现有物理量模型，因此 `valid_bits > 16` 或 U32 位宽未知时会在预检阶段拒绝执行。不得由 `valid_bits` 自动推导 `digital_full`、ADC 满量程或探测器饱和点。
