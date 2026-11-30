@@ -31,10 +31,11 @@ import threading
 from unittest.mock import MagicMock, patch
 
 DECLARATION_RE = re.compile(
-    r"^IR_(STATION|ANALYSIS)_API\s+(?P<ret>[^;()\n]*?)\s*(?P<name>IR_\w+)\s*"
-    r"\((?P<params>[^;()]*)\)\s*IR_(?:STATION|ANALYSIS)_NOEXCEPT",
+    r"^IR_(STATION|ANALYSIS|METRIC_HOST)_API\s+(?P<ret>[^;()\n]*?)\s*(?P<name>IR_\w+)\s*"
+    r"\((?P<params>[^;()]*)\)\s*IR_(?:STATION|ANALYSIS|METRIC_HOST)_NOEXCEPT",
     re.S | re.M)
-PUBLIC_HEADERS = ("IR_station.h", "IR_device.h", "IR_recipe.h", "IR_analysis.h")
+PUBLIC_HEADERS = ("IR_station.h", "IR_device.h", "IR_recipe.h", "IR_analysis.h",
+                  "IR_metric_host.h")
 
 # Scalar C spellings used by the public headers -> ctypes scalar types.
 SCALAR_CTYPES = {
@@ -154,6 +155,13 @@ def _normalize_ctype(text, irsdk):
             return ctypes.c_char_p        # const char * / char * (UTF-8 buffers)
         if base == "void":
             return ctypes.c_void_p
+        if base.rstrip("*").strip() == "IRMetricHost":
+            # Opaque host handle: IRMetricHost * -> c_void_p; IRMetricHost ** -> c_void_p *.
+            stars = base.count("*")
+            if stars == 0:
+                return ctypes.c_void_p
+            if stars == 1:
+                return ctypes.POINTER(ctypes.c_void_p)
         scalar = SCALAR_CTYPES.get(base)
         if scalar is not None:
             return ctypes.POINTER(scalar)
@@ -206,10 +214,10 @@ def parse_public_declarations(include_dir, irsdk):
 def check_declarations(irsdk, include_dir, libraries):
     declarations = parse_public_declarations(include_dir, irsdk)
     all_exports = set(irsdk.STATION_EXPORTS) | set(irsdk.ANALYSIS_EXPORTS)
-    # 37 station + 24 analysis exports: the version/ABI/build identity probes and
-    # IR_RequestStop are the only entries outside the error-buffer convention.
-    assert len(all_exports) == 61, len(all_exports)
-    assert len(irsdk.STATION_EXPORTS) == 37, len(irsdk.STATION_EXPORTS)
+    # 40 station + 24 analysis exports: version/ABI/build probes, IR_RequestStop and
+    # IR_MetricHostClose are the entries outside the error-buffer convention.
+    assert len(all_exports) == 64, len(all_exports)
+    assert len(irsdk.STATION_EXPORTS) == 40, len(irsdk.STATION_EXPORTS)
     assert len(irsdk.ANALYSIS_EXPORTS) == 24, len(irsdk.ANALYSIS_EXPORTS)
     assert set(declarations) == all_exports, (
         f"header declaration set mismatch: missing={sorted(all_exports - set(declarations))} "
@@ -228,8 +236,8 @@ def check_declarations(irsdk, include_dir, libraries):
         for index, (declared, actual) in enumerate(zip(declared_argtypes, bound_argtypes)):
             assert actual is declared, (
                 f"{export}: parameter {index} ctypes type={actual} but header declares {declared}")
-        assert declared_restype is not None or export == irsdk.STOP_EXPORT, (
-            f"{export}: only IR_RequestStop may return void")
+        assert declared_restype is not None or export in irsdk.VOID_EXPORTS, (
+            f"{export}: only IR_RequestStop / IR_MetricHostClose may return void")
     for name in (irsdk.VERSION_PROBE_EXPORTS + irsdk.ABI_PROBE_EXPORTS
                  + irsdk.BUILD_ID_PROBE_EXPORTS):
         assert declarations[name][1] == [], f"{name} must take no parameters"
@@ -253,7 +261,7 @@ def check_exports(irsdk, libraries, expected_version):
         assert hasattr(libraries.station, name), f"IR_station is missing export {name}"
     for name in irsdk.ANALYSIS_EXPORTS:
         assert hasattr(libraries.analysis, name), f"IR_analysis is missing export {name}"
-    assert len(irsdk.STATION_EXPORTS) == 37, len(irsdk.STATION_EXPORTS)
+    assert len(irsdk.STATION_EXPORTS) == 40, len(irsdk.STATION_EXPORTS)
     assert len(irsdk.ANALYSIS_EXPORTS) == 24, len(irsdk.ANALYSIS_EXPORTS)
 
     versions = irsdk.sdk_versions(libraries.library_dir)
@@ -1079,7 +1087,7 @@ def check_entry_point_contracts(irsdk, library_dir, bindings_dir, expected_versi
         libraries.abi_version
 
     # Every ABI export (37 station + 24 analysis = 61) is bound on the returned handles.
-    assert len(irsdk.STATION_EXPORTS) == 37 and len(irsdk.ANALYSIS_EXPORTS) == 24
+    assert len(irsdk.STATION_EXPORTS) == 40 and len(irsdk.ANALYSIS_EXPORTS) == 24
     missing_station = [name for name in irsdk.STATION_EXPORTS if name not in station.__dict__]
     missing_analysis = [name for name in irsdk.ANALYSIS_EXPORTS if name not in analysis.__dict__]
     assert not missing_station, missing_station
@@ -1175,6 +1183,77 @@ def check_32bit_rejection(bindings_dir):
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 
 
+def check_metric_host(irsdk, libraries, mean_plugin):
+    """Standalone (Recipe-free) host through the official binding: real example plugin only."""
+    assert Path(mean_plugin).is_file(), f"example mean plugin missing: {mean_plugin}"
+    station = libraries.station
+
+    def call(function, *args):
+        err = ctypes.create_string_buffer(1024)
+        status = function(*args, err, len(err))
+        return status, err.value.decode("utf-8", errors="replace")
+
+    host = ctypes.c_void_p()
+    options = irsdk.IRMetricHostOptions(ctypes.sizeof(irsdk.IRMetricHostOptions),
+                                        str(mean_plugin).encode("utf-8"))
+    status, text = call(station.IR_MetricHostOpen, ctypes.byref(options), ctypes.byref(host))
+    assert status == irsdk.IR_OK and host.value, (status, text)
+    try:
+        pixels = (ctypes.c_uint16 * 8)(0, 1, 2, 3, 4, 5, 6, 7)
+        stamps = (irsdk.IRFrameStamp * 2)()
+        stamps[1].sequence = 2
+        view = irsdk.IRSlotView()
+        view.slot_kind = irsdk.IR_PLUGIN_SLOT_BATCH
+        view.array = irsdk.IRArrayView(ctypes.cast(pixels, ctypes.c_void_p), ctypes.sizeof(pixels),
+                                       irsdk.IR_TYPE_U16, 2, 2, 2)
+        view.valid_bits = 16
+        view.stamps = ctypes.cast(stamps, ctypes.POINTER(irsdk.IRFrameStamp))
+        inputs = (irsdk.IRMetricHostInput * 1)()
+        inputs[0].struct_size = ctypes.sizeof(irsdk.IRMetricHostInput)
+        inputs[0].io_key = b"frames"
+        inputs[0].view = view
+        inputs[0].stamp_capacity = 2
+        scalars = (irsdk.IRMetricHostScalar * 1)()
+        scalars[0].io_key = b".mean_dn"
+        scalars[0].value = 12345.0
+        run = irsdk.IRMetricHostRunOptions()
+        run.struct_size = ctypes.sizeof(irsdk.IRMetricHostRunOptions)
+        run.method_name = b"plugin:example.mean_dn"
+        run.params_json = b"{}"
+        run.geometry = irsdk.IRGeometry(2, 2, 16)
+        run.inputs = ctypes.cast(inputs, ctypes.POINTER(irsdk.IRMetricHostInput))
+        run.input_count = 1
+        run.scalars = ctypes.cast(scalars, ctypes.POINTER(irsdk.IRMetricHostScalar))
+        run.scalar_capacity = 1
+        result = irsdk.IRMetricHostRunResult()
+        result.struct_size = ctypes.sizeof(irsdk.IRMetricHostRunResult)
+        status, text = call(station.IR_MetricHostRun, host, ctypes.byref(run),
+                            ctypes.byref(result))
+        assert status == irsdk.IR_OK, (status, text)
+        assert result.scalars_written == 1 and result.maps_written == 0
+        assert abs(scalars[0].value - 3.5) < 1e-12, scalars[0].value
+
+        # Unknown method: explicit bad argument, counters reset.
+        run.method_name = b"plugin:example.absent"
+        status, _ = call(station.IR_MetricHostRun, host, ctypes.byref(run), ctypes.byref(result))
+        assert status == irsdk.IR_BAD_ARGUMENT, status
+        assert result.scalars_written == 0
+
+        # Cancellation through the synchronous callback: nothing published.
+        run.method_name = b"plugin:example.mean_dn"
+        scalars[0].value = 12345.0
+        run.is_cancelled = irsdk.IRMetricHostCancel(lambda _ctx: 1)
+        try:
+            status, _ = call(station.IR_MetricHostRun, host, ctypes.byref(run),
+                             ctypes.byref(result))
+        finally:
+            run.is_cancelled = irsdk.IRMetricHostCancel()
+        assert status == irsdk.IR_CANCELLED, status
+        assert result.scalars_written == 0 and scalars[0].value == 12345.0
+    finally:
+        station.IR_MetricHostClose(host)
+
+
 def smoke_calls(irsdk, libraries, examples_dir):
     analysis = libraries.analysis
     station = libraries.station
@@ -1254,6 +1333,8 @@ def main():
                         help="bindings/python containing the irsdk package")
     parser.add_argument("--examples-dir", type=Path, required=True,
                         help="examples/ templates used by the recipe preflight smoke call")
+    parser.add_argument("--mean-plugin", type=Path, required=True,
+                        help="built examples/plugins/mean_dn plugin for the metric-host checks")
     parser.add_argument("--include-dir", type=Path, default=None,
                         help="include/ with the public headers (defaults to <repo>/include)")
     args = parser.parse_args()
@@ -1289,6 +1370,7 @@ def main():
     check_abi_build_identity(irsdk, libraries, args.expected_version)
     declarations = check_declarations(irsdk, include_dir, libraries)
     check_exports(irsdk, libraries, args.expected_version)
+    check_metric_host(irsdk, libraries, args.mean_plugin.resolve())
     smoke_calls(irsdk, libraries, args.examples_dir.resolve())
     field_count = sum(len(entry["fields"]) for entry in compiler.values())
     print(f"python_binding_abi: {len(sizes)} structs / {field_count} field offsets, "

@@ -1,3 +1,4 @@
+#include "IR_metric_host.h"
 #include "IR_recipe.h"
 #include "IR_station.h"
 #include <nlohmann/json.hpp>
@@ -127,6 +128,361 @@ std::string pluginFilename(const char *stem)
 #endif
 }
 
+
+/* Standalone (Recipe-free) metric host: the loader/validate path must be reusable without any
+ * Recipe/station JSON. Only the typed U16 batch input and named map/scalar outputs are in scope;
+ * everything else must be rejected explicitly rather than approximated. */
+void testMetricHostNoRecipe(const fs::path &srcPluginDir, const fs::path &meanPlugin)
+{
+    char err[1024]{};
+    const std::string meanPath = utf8(meanPlugin);
+    IRMetricHostOptions openOptions{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                    meanPath.c_str()};
+    IRMetricHost *host = nullptr;
+    CHECK(IR_MetricHostOpen(&openOptions, &host, err, sizeof err) == IR_OK);
+    CHECK(host != nullptr);
+
+    uint16_t pixels[2 * 2 * 2] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint32_t widePixels[2 * 2 * 2] = {0, 1, 2, 3, 4, 5, 6, 7};
+    IRFrameStamp stamps[2]{};
+    stamps[0].sequence = 1;
+    stamps[1].sequence = 2;
+    auto makeInput = [&stamps](IRMetricHostInput &input, int32_t kind, int32_t dataType, void *data,
+                               uint64_t bytes, int32_t frames) {
+        input = IRMetricHostInput{};
+        input.struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+        input.io_key = "frames";
+        input.view.slot_kind = kind;
+        input.view.array = IRArrayView{data, bytes, dataType, 2, 2, frames};
+        input.view.valid_bits = 16;
+        input.view.stamps = stamps;
+        input.stamp_capacity = frames;
+    };
+    auto makeRun = [](IRMetricHostInput *input, uint32_t inputs, IRMetricHostMap *maps,
+                      uint32_t mapCapacity, IRMetricHostScalar *scalars, uint32_t scalarCapacity) {
+        IRMetricHostRunOptions run{};
+        run.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+        run.method_name = "plugin:example.mean_dn";
+        run.params_json = "{}";
+        run.geometry = IRGeometry{2, 2, 16};
+        run.inputs = input;
+        run.input_count = inputs;
+        run.maps = maps;
+        run.map_capacity = mapCapacity;
+        run.scalars = scalars;
+        run.scalar_capacity = scalarCapacity;
+        return run;
+    };
+
+    IRMetricHostInput batch{};
+    makeInput(batch, IR_PLUGIN_SLOT_BATCH, IR_TYPE_U16, pixels, sizeof pixels, 2);
+    IRMetricHostScalar scalar{};
+    scalar.io_key = ".mean_dn";
+    scalar.value = 12345.0;
+    IRMetricHostRunOptions run = makeRun(&batch, 1, nullptr, 0, &scalar, 1);
+    IRMetricHostRunResult result{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0};
+    CHECK(IR_MetricHostRun(host, &run, &result, err, sizeof err) == IR_OK);
+    CHECK(result.scalars_written == 1 && result.maps_written == 0 && result.bytes_used == 0);
+    CHECK(std::abs(scalar.value - 3.5) < 1e-12);
+
+    // Missing required input -> prepare rejects, nothing published.
+    scalar.value = 12345.0;
+    IRMetricHostRunOptions missing = makeRun(nullptr, 0, nullptr, 0, &scalar, 1);
+    CHECK(IR_MetricHostRun(host, &missing, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.scalars_written == 0 && scalar.value == 12345.0);
+
+    // Unknown method -> bad argument, nothing published.
+    IRMetricHostRunOptions unknown = run;
+    unknown.method_name = "plugin:example.absent";
+    CHECK(IR_MetricHostRun(host, &unknown, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // U32 batch is designed but not implemented -> explicit IR_UNSUPPORTED (never approximated).
+    IRMetricHostInput wide{};
+    makeInput(wide, IR_PLUGIN_SLOT_BATCH, IR_TYPE_U32, widePixels, sizeof widePixels, 2);
+    IRMetricHostRunOptions wideRun = makeRun(&wide, 1, nullptr, 0, &scalar, 1);
+    CHECK(IR_MetricHostRun(host, &wideRun, &result, err, sizeof err) == IR_UNSUPPORTED);
+
+    // Non-batch input kinds are not implemented by this host version.
+    IRMetricHostInput mapInput{};
+    makeInput(mapInput, IR_PLUGIN_SLOT_DOUBLE_MAP, IR_TYPE_F64, pixels, sizeof pixels, 1);
+    IRMetricHostRunOptions mapRun = makeRun(&mapInput, 1, nullptr, 0, &scalar, 1);
+    CHECK(IR_MetricHostRun(host, &mapRun, &result, err, sizeof err) == IR_UNSUPPORTED);
+
+    // Synchronous cancel -> IR_CANCELLED and caller buffers untouched.
+    scalar.value = 12345.0;
+    IRMetricHostRunOptions cancelled = run;
+    cancelled.is_cancelled = [](void *) -> int32_t { return 1; };
+    CHECK(IR_MetricHostRun(host, &cancelled, &result, err, sizeof err) == IR_CANCELLED);
+    CHECK(result.scalars_written == 0 && scalar.value == 12345.0);
+
+    IR_MetricHostClose(host);
+    IR_MetricHostClose(nullptr);
+
+    // Map output + budget: use the existing good test plugin (U16 batch -> span map + scalars).
+    const std::string goodPath = utf8(srcPluginDir / pluginFilename("ir_test_plugin_good"));
+    IRMetricHostOptions goodOptions{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                    goodPath.c_str()};
+    IRMetricHost *goodHost = nullptr;
+    CHECK(IR_MetricHostOpen(&goodOptions, &goodHost, err, sizeof err) == IR_OK);
+    IRMetricHostInput goodBatch{};
+    makeInput(goodBatch, IR_PLUGIN_SLOT_BATCH, IR_TYPE_U16, pixels, sizeof pixels, 2);
+    double spanMap[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap spanOut{"span_map", spanMap, 2, 2, sizeof spanMap};
+    IRMetricHostScalar spanScalars[3] = {{".min_dn", "DN", 12345.0},
+                                         {".max_dn", "DN", 12345.0},
+                                         {".span_dn", "DN", 12345.0}};
+    IRMetricHostRunOptions spanRun = makeRun(&goodBatch, 1, &spanOut, 1, spanScalars, 3);
+    spanRun.method_name = "plugin:test.pixel_span";
+    CHECK(IR_MetricHostRun(goodHost, &spanRun, &result, err, sizeof err) == IR_OK);
+    CHECK(result.maps_written == 1 && result.scalars_written == 3);
+    CHECK(result.bytes_used == 4 * sizeof(double));
+    CHECK(spanMap[0] == 4.0 && spanMap[1] == 4.0 && spanMap[2] == 4.0 && spanMap[3] == 4.0);
+    CHECK(spanScalars[0].value == 0.0 && spanScalars[1].value == 7.0 && spanScalars[2].value == 7.0);
+
+    // Budget rejection happens before execute: caller buffers keep their sentinels.
+    double guarded[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap guardedOut{"span_map", guarded, 2, 2, sizeof guarded};
+    IRMetricHostRunOptions budgetRun = spanRun;
+    budgetRun.maps = &guardedOut;
+    budgetRun.max_bytes = 8;
+    CHECK(IR_MetricHostRun(goodHost, &budgetRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && guarded[0] == 999.0 && guarded[3] == 999.0);
+
+    // Caller buffer geometry must match what the plugin allocates.
+    IRMetricHostMap wrongOut{"span_map", guarded, 3, 2, sizeof guarded};
+    IRMetricHostRunOptions geometryRun = spanRun;
+    geometryRun.maps = &wrongOut;
+    CHECK(IR_MetricHostRun(goodHost, &geometryRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    IR_MetricHostClose(goodHost);
+}
+
+/* C ABI hard boundaries: exceptions must not cross the C boundary, counters must never report a
+ * previous success, and every borrowed/caller buffer is validated before the plugin runs. */
+void testMetricHostBoundaries(const fs::path &srcPluginDir, const fs::path &meanPlugin)
+{
+    char err[1024]{};
+    const std::string meanPath = utf8(meanPlugin);
+
+    // Open: a writable out_host is initialised even when the options are rejected.
+    IRMetricHost *host = reinterpret_cast<IRMetricHost *>(0x1);
+    IRMetricHostOptions badOptions{};
+    badOptions.struct_size = 0;
+    badOptions.plugin_utf8_path = meanPath.c_str();
+    CHECK(IR_MetricHostOpen(&badOptions, &host, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(host == nullptr);
+
+    IRMetricHostOptions options{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                meanPath.c_str()};
+    CHECK(IR_MetricHostOpen(&options, &host, err, sizeof err) == IR_OK);
+    CHECK(host != nullptr);
+
+    uint16_t pixels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    IRFrameStamp stamps[2]{};
+    stamps[1].sequence = 2;
+    auto baseInput = [&]() {
+        IRMetricHostInput input{};
+        input.struct_size = static_cast<int32_t>(sizeof(IRMetricHostInput));
+        input.io_key = "frames";
+        input.view.slot_kind = IR_PLUGIN_SLOT_BATCH;
+        input.view.array = IRArrayView{pixels, sizeof pixels, IR_TYPE_U16, 2, 2, 2};
+        input.view.valid_bits = 16;
+        input.view.stamps = stamps;
+        input.stamp_capacity = 2;
+        return input;
+    };
+    auto baseRun = [](IRMetricHostInput *input, IRMetricHostScalar *scalars) {
+        IRMetricHostRunOptions run{};
+        run.struct_size = static_cast<int32_t>(sizeof(IRMetricHostRunOptions));
+        run.method_name = "plugin:example.mean_dn";
+        run.params_json = "{}";
+        run.geometry = IRGeometry{2, 2, 16};
+        run.inputs = input;
+        run.input_count = 1;
+        run.scalars = scalars;
+        run.scalar_capacity = 1;
+        return run;
+    };
+
+    IRMetricHostInput input = baseInput();
+    IRMetricHostScalar scalar{".mean_dn", "DN", 12345.0};
+    IRMetricHostRunResult result{static_cast<int32_t>(sizeof(IRMetricHostRunResult)), 0, 0, 0};
+    IRMetricHostRunOptions run = baseRun(&input, &scalar);
+    CHECK(IR_MetricHostRun(host, &run, &result, err, sizeof err) == IR_OK);
+    CHECK(result.scalars_written == 1);
+
+    // Counters reset before every other error (no stale success reporting).
+    IRMetricHostRunOptions empty = run;
+    empty.method_name = "";
+    CHECK(IR_MetricHostRun(host, &empty, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && result.scalars_written == 0 && result.bytes_used == 0);
+
+    IRMetricHostRunOptions nullInputs = run;
+    nullInputs.inputs = nullptr;
+    nullInputs.input_count = 1;
+    CHECK(IR_MetricHostRun(host, &nullInputs, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.scalars_written == 0);
+
+    IRMetricHostRunResult shortResult{0, 7, 7, 7};
+    CHECK(IR_MetricHostRun(host, &run, &shortResult, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Unaligned U16 view.
+    IRMetricHostInput unaligned = baseInput();
+    unaligned.view.array.data = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(pixels) + 1);
+    IRMetricHostRunOptions unalignedRun = baseRun(&unaligned, &scalar);
+    CHECK(IR_MetricHostRun(host, &unalignedRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // valid_bits outside 0..16.
+    IRMetricHostInput wideBits = baseInput();
+    wideBits.view.valid_bits = 17;
+    IRMetricHostRunOptions wideBitsRun = baseRun(&wideBits, &scalar);
+    CHECK(IR_MetricHostRun(host, &wideBitsRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Input view must match the run geometry.
+    IRMetricHostInput wrongShape = baseInput();
+    wrongShape.view.array.width = 3;
+    IRMetricHostRunOptions wrongShapeRun = baseRun(&wrongShape, &scalar);
+    CHECK(IR_MetricHostRun(host, &wrongShapeRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Stamps are borrowed and must be present with a typed capacity.
+    IRMetricHostInput noStamps = baseInput();
+    noStamps.view.stamps = nullptr;
+    IRMetricHostRunOptions noStampsRun = baseRun(&noStamps, &scalar);
+    CHECK(IR_MetricHostRun(host, &noStampsRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    IRMetricHostInput shortStamps = baseInput();
+    shortStamps.stamp_capacity = 1;
+    IRMetricHostRunOptions shortStampsRun = baseRun(&shortStamps, &scalar);
+    CHECK(IR_MetricHostRun(host, &shortStampsRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Batch inputs must not smuggle opaque data.
+    IRMetricHostInput opaque = baseInput();
+    opaque.view.opaque_data = pixels;
+    IRMetricHostRunOptions opaqueRun = baseRun(&opaque, &scalar);
+    CHECK(IR_MetricHostRun(host, &opaqueRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // Cancel is checked before prepare: nothing published, counters stay zero.
+    scalar.value = 12345.0;
+    IRMetricHostRunOptions cancelled = run;
+    cancelled.is_cancelled = [](void *ctx) -> int32_t {
+        auto *calls = static_cast<int *>(ctx);
+        ++*calls;
+        return 1;
+    };
+    int cancelCalls = 0;
+    cancelled.cancel_ctx = &cancelCalls;
+    CHECK(IR_MetricHostRun(host, &cancelled, &result, err, sizeof err) == IR_CANCELLED);
+    CHECK(cancelCalls == 1 && result.scalars_written == 0 && scalar.value == 12345.0);
+
+    // The first poll is before prepare. The second is made from inside the v2 plugin.
+    cancelCalls = 0;
+    cancelled.is_cancelled = [](void *ctx) -> int32_t {
+        if (++*static_cast<int *>(ctx) == 2)
+            throw std::runtime_error("cancel probe failure");
+        return 0;
+    };
+    CHECK(IR_MetricHostRun(host, &cancelled, &result, err, sizeof err) == IR_COMPUTATION_FAILED);
+    CHECK(cancelCalls == 2 && result.scalars_written == 0 && scalar.value == 12345.0);
+
+    IR_MetricHostClose(host);
+
+    // Aliasing / alignment on map outputs, and exception containment, use the good test plugin.
+    const std::string goodPath = utf8(srcPluginDir / pluginFilename("ir_test_plugin_good"));
+    IRMetricHostOptions goodOptions{static_cast<int32_t>(sizeof(IRMetricHostOptions)),
+                                    goodPath.c_str()};
+    IRMetricHost *goodHost = nullptr;
+    CHECK(IR_MetricHostOpen(&goodOptions, &goodHost, err, sizeof err) == IR_OK);
+
+    double backing[4] = {0.0, 0.0, 0.0, 0.0};
+    IRMetricHostInput overlapping = baseInput();
+    overlapping.view.array.data = reinterpret_cast<uint16_t *>(backing);
+    overlapping.view.array.byte_size = sizeof(uint16_t) * 4;
+    overlapping.view.array.frames = 1;
+    overlapping.stamp_capacity = 1;
+    IRMetricHostMap aliasMap{"span_map", backing, 2, 2, sizeof backing};
+    IRMetricHostScalar spanScalars[3] = {{".min_dn", "DN", 0.0},
+                                         {".max_dn", "DN", 0.0},
+                                         {".span_dn", "DN", 0.0}};
+    IRMetricHostRunOptions aliasRun = baseRun(&overlapping, spanScalars);
+    aliasRun.method_name = "plugin:test.pixel_span";
+    aliasRun.scalar_capacity = 3;
+    aliasRun.maps = &aliasMap;
+    aliasRun.map_capacity = 1;
+    CHECK(IR_MetricHostRun(goodHost, &aliasRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    double unalignedMap[4] = {0.0, 0.0, 0.0, 0.0};
+    IRMetricHostMap misaligned{"span_map",
+                               reinterpret_cast<double *>(
+                                   reinterpret_cast<char *>(unalignedMap) + 1),
+                               2, 2, sizeof unalignedMap};
+    IRMetricHostInput plain = baseInput();
+    IRMetricHostRunOptions misalignedRun = baseRun(&plain, spanScalars);
+    misalignedRun.method_name = "plugin:test.pixel_span";
+    misalignedRun.scalar_capacity = 3;
+    misalignedRun.maps = &misaligned;
+    misalignedRun.map_capacity = 1;
+    CHECK(IR_MetricHostRun(goodHost, &misalignedRun, &result, err, sizeof err) ==
+          IR_BAD_ARGUMENT);
+
+    // Two bound maps: shared data is rejected (zero publish) and the total budget is checked
+    // before execute, not per allocation.
+    double shared[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap sharedA{"a_map", shared, 2, 2, sizeof shared};
+    IRMetricHostMap sharedB{"b_map", shared, 2, 2, sizeof shared};
+    IRMetricHostScalar sumScalar{".sum", "DN", 12345.0};
+    IRMetricHostRunOptions twoMaps = baseRun(&plain, &sumScalar);
+    twoMaps.method_name = "plugin:test.two_maps";
+    IRMetricHostMap sharedMaps[2] = {sharedA, sharedB};
+    twoMaps.maps = sharedMaps;
+    twoMaps.map_capacity = 2;
+    CHECK(IR_MetricHostRun(goodHost, &twoMaps, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && result.scalars_written == 0 &&
+          shared[0] == 999.0 && sumScalar.value == 12345.0);
+
+    double mapA[4] = {999.0, 999.0, 999.0, 999.0};
+    double mapB[4] = {999.0, 999.0, 999.0, 999.0};
+    IRMetricHostMap separate[2] = {{"a_map", mapA, 2, 2, sizeof mapA},
+                                   {"b_map", mapB, 2, 2, sizeof mapB}};
+    IRMetricHostRunOptions budgeted = twoMaps;
+    budgeted.maps = separate;
+    budgeted.max_bytes = 40; // two 2x2 maps need 64 bytes in total
+    CHECK(IR_MetricHostRun(goodHost, &budgeted, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.maps_written == 0 && mapA[0] == 999.0 && mapB[0] == 999.0 &&
+          sumScalar.value == 12345.0);
+
+    // A capacity smaller than width*height*8 is rejected before execute.
+    IRMetricHostMap shortCapacity{"b_map", mapB, 2, 2, sizeof(double) * 3};
+    IRMetricHostRunOptions shortCapacityRun = twoMaps;
+    shortCapacityRun.maps = &shortCapacity;
+    shortCapacityRun.map_capacity = 1;
+    CHECK(IR_MetricHostRun(goodHost, &shortCapacityRun, &result, err, sizeof err) ==
+          IR_BAD_ARGUMENT);
+
+    // ``unit`` is only an optional caller expectation; a mismatch is rejected.
+    sumScalar.value = 12345.0;
+    IRMetricHostScalar wrongUnit{".sum", "mV", 12345.0};
+    IRMetricHostRunOptions wrongUnitRun = twoMaps;
+    wrongUnitRun.scalars = &wrongUnit;
+    CHECK(IR_MetricHostRun(goodHost, &wrongUnitRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    budgeted.max_bytes = 64;
+    CHECK(IR_MetricHostRun(goodHost, &budgeted, &result, err, sizeof err) == IR_OK);
+    CHECK(result.maps_written == 2 && result.scalars_written == 1 &&
+          result.bytes_used == 64);
+    CHECK(mapA[0] == 0.0 && mapB[0] == 0.0 && mapA[3] == 3.0 && mapB[3] == 6.0);
+    CHECK(sumScalar.value == 18.0); // sum over i = 0..3 of (i + 2i)
+
+    // A plugin that throws a C++ exception must be contained by the C boundary.
+    IRMetricHostScalar throwScalar{".value", "count", 0.0};
+    IRMetricHostRunOptions throwing = baseRun(&plain, &throwScalar);
+    throwing.method_name = "plugin:test.throw_cxx";
+    throwing.scalar_capacity = 1;
+    CHECK(IR_MetricHostRun(goodHost, &throwing, &result, err, sizeof err) ==
+          IR_COMPUTATION_FAILED);
+    CHECK(result.maps_written == 0 && result.scalars_written == 0);
+
+    IR_MetricHostClose(goodHost);
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -135,8 +491,8 @@ int wmain(int argc, wchar_t **argv)
 int main(int argc, char **argv)
 #endif
 {
-    if (argc != 3) {
-        std::cerr << "Usage: plugin_abi_test <plugin_build_dir> <analysis_library>\n";
+    if (argc != 4) {
+        std::cerr << "Usage: plugin_abi_test <plugin_build_dir> <analysis_library> <mean_plugin>\n";
         return 2;
     }
 
@@ -148,6 +504,10 @@ int main(int argc, char **argv)
     CHECK(fs::is_regular_file(srcGood));
     CHECK(fs::is_regular_file(srcBad));
     CHECK(fs::is_regular_file(srcDuplicate));
+    const fs::path meanPlugin(argv[3]);
+    CHECK(fs::is_regular_file(meanPlugin));
+    testMetricHostNoRecipe(srcPluginDir, meanPlugin);
+    testMetricHostBoundaries(srcPluginDir, meanPlugin);
 
     // Chinese + spaces directory to verify UTF-8 path handling across Windows & Linux.
     TempDirGuard root("\xE6\xB5\x8B\xE8\xAF\x95 \xE6\x8F\x92\xE4\xBB\xB6 \xE7\x9B\xAE\xE5\xBD\x95");

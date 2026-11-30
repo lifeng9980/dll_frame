@@ -7,7 +7,7 @@ IR SDK 面向 Windows x64 与 Ubuntu 24.04 x86-64 使用同一份源码和公共
 | Station | `IR_station.dll` | `libIR_station.so` | 仪器控制、原始帧采集、JSON 测试流程与结果保存 |
 | Analysis | `IR_analysis.dll` | `libIR_analysis.so` | 帧均值、时域噪声、ROI 均值、Noise3D 两阶段、GB/GJB、闪元与 1D/2D FFT（零 Qt/OpenCV） |
 
-应用包含 `IR_station.h`、`IR_device.h`、`IR_recipe.h`、`IR_analysis.h` 或 `IR_plugin_abi.h`，以 `IR_*` 调用 C 接口。两个库分别提供 `IR_StationVersion()` 与 `IR_AnalysisVersion()` 运行期版本查询；Windows DLL 同时内嵌 `VERSIONINFO` 文件版本资源。公共状态码与 UTF-8 错误缓冲区约定见 `IR_status.h`。客户程序只需要两个 SDK 库及所用语言的运行环境；详细接入与配方/样例说明见 [客户接入说明](docs/客户接入说明.md)。
+应用包含 `IR_station.h`、`IR_device.h`、`IR_recipe.h`、`IR_analysis.h`、`IR_plugin_abi.h` 或 `IR_metric_host.h`，以 `IR_*` 调用 C 接口。两个库分别提供 `IR_StationVersion()` 与 `IR_AnalysisVersion()` 运行期版本查询；Windows DLL 同时内嵌 `VERSIONINFO` 文件版本资源。公共状态码与 UTF-8 错误缓冲区约定见 `IR_status.h`。客户程序只需要两个 SDK 库及所用语言的运行环境；详细接入与配方/样例说明见 [客户接入说明](docs/客户接入说明.md)。
 
 ## 客户集成入口
 
@@ -16,7 +16,7 @@ IR SDK 面向 Windows x64 与 Ubuntu 24.04 x86-64 使用同一份源码和公共
 | C ABI | `include/IR_*.h` + `windows-x64/{bin,lib}`（或 `linux-x86_64/lib`） | 纯 C99/C11 头文件，零第三方运行库 |
 | ABI/构建身份 | `IR_StationAbiVersion` / `IR_AnalysisAbiVersion` / `IR_StationBuildId` / `IR_AnalysisBuildId` | ABI 号独立于软件版本；Build ID 形如 `abi<ABI>\|<提交>\|<配置>\|<编译器>\|<架构>\|<每构建摘要>`，双库来自同一次构建时相同，混装可在加载阶段拒绝 |
 | CMake 包 | `find_package(IRSDK CONFIG REQUIRED)` → `IRSDK::IR_station`、`IRSDK::IR_analysis` | 标准安装前缀走 `<prefix>/lib/cmake/IRSDK/`；解压包走 `<pkg_root>/cmake/IRSDKConfig.cmake`（`-DIRSDK_DIR=<pkg_root>/cmake`）。同时提供 `IRSDK_VERSION`、`IRSDK_ROOT_DIR`、`IRSDK_INCLUDE_DIR`、`IRSDK_PYTHON_BINDINGS_DIR` |
-| Python | `import irsdk`（`bindings/python/irsdk`） | 纯 `ctypes` 镜像：枚举与状态码常量、41 个公共结构体尺寸校验、61 个导出符号签名、ABI/构建身份握手（`IR_*AbiVersion` / `IR_*BuildId`）、`load_sdk`/`call_sdk`/`sdk_versions` |
+| Python | `import irsdk`（`bindings/python/irsdk`） | 纯 `ctypes` 镜像：枚举与状态码常量、47 个公共结构体尺寸校验、64 个导出符号签名、ABI/构建身份握手（`IR_*AbiVersion` / `IR_*BuildId`）、`load_sdk`/`call_sdk`/`sdk_versions` |
 | CLI | `windows-x64/bin/ir_run_recipe.exe`、`ir_capture_accept.exe` | 离线预检、配方执行、采帧拷机 |
 
 包内目录形状：`include/`、`windows-x64/bin`、`windows-x64/lib`、`linux-x86_64/lib`、`cmake/`、`bindings/python/`、`examples/`、`simulators/`、`docs/`、`third_party/`、`SDK.md`。`third_party/nlohmann_json` 仅供独立编译的 CLI 样例使用，不进入 SDK 双库的运行时依赖。
@@ -45,7 +45,7 @@ IR SDK 面向 Windows x64 与 Ubuntu 24.04 x86-64 使用同一份源码和公共
 | RAW16 / RAW32_LE 回放与 U16 实时采集 | 已验证（回放/队列/预览）；DirectShow 实机待验 | 源码支持（RAW16 / RAW32_LE 回放、U16 V4L2） | RAW32_LE 仅用于离线小端 U32 存储；不代表硬件支持某种 20-bit 传输编码；不做 RGB/YUV 转换 |
 | 仪器控制与虚拟工位 | TCP 虚拟工位与 DMM6500 USB/NI-VISA 真机二极管档读取已验证；IT6332A USB/NI-VISA 已实现协议与资源互斥并在离线校验/TCP 回归中通过（真机待验）；6 路 `com0com` HIL 为可选验收项 | 源码支持（Asio TCP/串口/PTY） | 覆盖 PCN7-LT/DCN1000/IT6332A/GWS STEN/DMM6500/0xCC 探测器/Modbus 制冷机 |
 | PCIe-1433 NI-IMAQ | 暂不支持（返回 `IR_UNSUPPORTED`） | 暂不支持 | 枚举编号 `IR_NI_IMAQ = 4` 已预留 |
-| 内置分析算子与外部插件 | 离线与小数组全通过（`<= 1e-8 DN`） | 源码支持 | 零 Qt/OpenCV；`IR_plugin_abi.h` 支持 `plugin:<ns>.<name>` 动态插件 |
+| 内置分析算子与外部插件 | 离线与小数组全通过（`<= 1e-8 DN`） | 源码支持 | 零 Qt/OpenCV；`IR_plugin_abi.h` 支持 `plugin:<ns>.<name>` 动态插件；`IR_metric_host.h` 提供 Recipe 之外的独立单次宿主（U16 batch → 具名 map/标量；其余输入/输出类型显式 `IR_UNSUPPORTED`） |
 
 - **标准差口径**：JSON 配方 `temporal_noise` 输出的 `temporal_noise_dn` 采用逐像元**样本标准差**（`sample_std = 1`，分母 `N - 1`）；GB/GJB 噪声图 `vn` 采用**总体标准差**（`sample_std = 0`，分母 `N`）。
 - **高位宽物理指标**：U32 通用图像算子可处理超过 65535 的 DN；当前 GB/GJB 配方指标仍使用现有物理量模型，因此 `valid_bits > 16` 或 U32 位宽未知时会在预检阶段拒绝执行。不得由 `valid_bits` 自动推导 `digital_full`、ADC 满量程或探测器饱和点。

@@ -382,6 +382,52 @@ int32_t execEmitNan(const IRHostCallbacks *host, IRGeometry, const char *, char 
     });
 }
 
+
+int32_t prepTwoMaps(const IRPrepareCallbacks *prep, const char *, char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!prep || !prep->prepare_ctx)
+            return IR_NULL_POINTER;
+        int32_t bound = 0;
+        int32_t st = prep->require_input_slot(prep->prepare_ctx, "frames",
+                                              IR_PLUGIN_SLOT_BATCH, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->bind_output_slot(prep->prepare_ctx, "a_map",
+                                    IR_PLUGIN_SLOT_DOUBLE_MAP, 1, &bound);
+        if (st != IR_OK) return st;
+        st = prep->bind_output_slot(prep->prepare_ctx, "b_map",
+                                    IR_PLUGIN_SLOT_DOUBLE_MAP, 1, &bound);
+        if (st != IR_OK) return st;
+        return prep->declare_scalar_output(prep->prepare_ctx, ".sum", "DN");
+    });
+}
+
+int32_t execTwoMaps(const IRHostCallbacks *host, IRGeometry geometry, const char *,
+                    char *err, int32_t errBytes)
+{
+    return ir_plugin_guard(err, errBytes, [&]() -> int32_t {
+        if (!host || !host->host_ctx || !host->alloc_double_map || !host->emit_scalar)
+            return IR_NULL_POINTER;
+        double *a = nullptr;
+        double *b = nullptr;
+        int32_t st = host->alloc_double_map(host->host_ctx, "a_map", geometry.width,
+                                            geometry.height, &a);
+        if (st != IR_OK) return st;
+        st = host->alloc_double_map(host->host_ctx, "b_map", geometry.width,
+                                    geometry.height, &b);
+        if (st != IR_OK) return st;
+        const size_t count = static_cast<size_t>(geometry.width) *
+                             static_cast<size_t>(geometry.height);
+        double sum = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            a[i] = static_cast<double>(i);
+            b[i] = static_cast<double>(i) * 2.0;
+            sum += a[i] + b[i];
+        }
+        return host->emit_scalar(host->host_ctx, ".sum", sum);
+    });
+}
+
 const IRMetricPlugin kPlugins[]{
     {
         IR_PLUGIN_ABI_VERSION,
@@ -438,6 +484,14 @@ const IRMetricPlugin kPlugins[]{
         "frames",
         prepSimpleFrames,
         execEmitNan
+    },
+    {
+        IR_PLUGIN_ABI_VERSION,
+        "ir.test.suite",
+        "plugin:test.two_maps",
+        "frames",
+        prepTwoMaps,
+        execTwoMaps
     }
 };
 

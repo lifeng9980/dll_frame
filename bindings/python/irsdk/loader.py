@@ -2,7 +2,7 @@
 
 This module complements :mod:`irsdk.abi` (structs/enums/callbacks) with:
 
-* the exact ``argtypes``/``restype`` of all 61 exported functions (37 station + 24 analysis),
+* the exact ``argtypes``/``restype`` of all 64 exported functions (40 station + 24 analysis),
 * the ABI/build-identity handshake that keeps one SDK build per process,
 * one loader transaction shared by ``load_sdk`` / ``load_station`` / ``load_analysis``:
   directory identity, native modules in dependency order, gates and a rollback that only
@@ -53,6 +53,12 @@ from .abi import (
     IRGjbDriftContext,
     IRGjbSummary,
     IRMapSummary,
+    IRMetricHostMap,
+    IRMetricHostOptions,
+    IRMetricHostRunOptions,
+    IRMetricHostRunResult,
+    IRMetricHostScalar,
+    IRMetricHostInput,
     IRNoise3DCalibOutputs,
     IRNoise3DCalibParams,
     IRNoise3DComputeOutputs,
@@ -175,21 +181,31 @@ ANALYSIS_SIGNATURES = (
     ("IR_Fft2dMagnitudeF64", (P(D), P(U8), I, I, I64, I, I, I, P(IRFft2dSummary), P(D), P(D))),
 )
 
+# Standalone metric host (include/IR_metric_host.h), exported by IR_station. The opaque host handle
+# is an untyped pointer; the host owns the plugin library and descriptors.
+METRIC_HOST_SIGNATURES = (
+    ("IR_MetricHostOpen", (P(IRMetricHostOptions), P(c.c_void_p))),
+    ("IR_MetricHostRun", (c.c_void_p, P(IRMetricHostRunOptions), P(IRMetricHostRunResult))),
+)
+METRIC_HOST_CLOSE = "IR_MetricHostClose"
+METRIC_HOST_EXPORTS = tuple(name for name, _ in METRIC_HOST_SIGNATURES) + (METRIC_HOST_CLOSE,)
+
 # Non-error-convention exports: the version/identity probes take no parameters and return their
-# value directly; IR_RequestStop returns void. They are also part of the export sets so the ELF
-# interposition gate covers them.
+# value directly; IR_RequestStop and IR_MetricHostClose return void. They are also part of the
+# export sets so the ELF interposition gate covers them.
 VERSION_PROBE_EXPORTS = ("IR_StationVersion", "IR_AnalysisVersion")
 ABI_PROBE_EXPORTS = ("IR_StationAbiVersion", "IR_AnalysisAbiVersion")
 BUILD_ID_PROBE_EXPORTS = ("IR_StationBuildId", "IR_AnalysisBuildId")
 
-# Full export sets: the probes above and IR_RequestStop are the only entries outside
-# the (..., char *err, int32_t err_bytes) convention.
-STATION_EXPORTS = tuple(name for name, _ in STATION_SIGNATURES) + (
-    "IR_StationVersion", "IR_StationAbiVersion", "IR_StationBuildId", "IR_RequestStop")
+# The version probes and void functions are outside the (..., err, err_bytes) convention.
+STATION_EXPORTS = (tuple(name for name, _ in STATION_SIGNATURES) + METRIC_HOST_EXPORTS +
+                   ("IR_StationVersion", "IR_StationAbiVersion", "IR_StationBuildId",
+                    "IR_RequestStop"))
 ANALYSIS_EXPORTS = tuple(name for name, _ in ANALYSIS_SIGNATURES) + (
     "IR_AnalysisVersion", "IR_AnalysisAbiVersion", "IR_AnalysisBuildId")
 
 STOP_EXPORT = "IR_RequestStop"
+VOID_EXPORTS = (STOP_EXPORT, METRIC_HOST_CLOSE)
 ERROR_CONVENTION_ARGS = len(_ERR_ARGS)
 
 
@@ -218,9 +234,36 @@ def _bind(library, signatures, flag):
     return library
 
 
+def _bind_metric_host(library):
+    """Bind the standalone metric host exports (IR_station only).
+
+    A library that predates include/IR_metric_host.h must fail loudly: silently missing
+    functions would turn a host call into an AttributeError much later.
+    """
+    for name, leading in METRIC_HOST_SIGNATURES:
+        function = getattr(library, name, None)
+        if function is None:
+            raise ImportError(
+                f"{getattr(library, '_name', '<sdk>')} does not export {name}: this SDK predates "
+                "the standalone metric host (include/IR_metric_host.h); use the SDK libraries "
+                "that accompany this binding")
+        function.argtypes = (*leading, *_ERR_ARGS)
+        function.restype = I
+    close = getattr(library, METRIC_HOST_CLOSE, None)
+    if close is None:
+        raise ImportError(
+            f"{getattr(library, '_name', '<sdk>')} does not export {METRIC_HOST_CLOSE}: this SDK "
+            "predates the standalone metric host (include/IR_metric_host.h)")
+    close.argtypes = (c.c_void_p,)
+    close.restype = None
+
+    return library
+
+
 def bind_station_dll(station_dll):
-    """Declare every ``IR_station.h`` / ``IR_device.h`` / ``IR_recipe.h`` signature."""
-    return _bind(station_dll, STATION_SIGNATURES, "_irsdk_station_bound")
+    """Declare every ``IR_station.h`` / ``IR_device.h`` / ``IR_recipe.h`` / metric host signature."""
+    library = _bind(station_dll, STATION_SIGNATURES, "_irsdk_station_bound")
+    return _bind_metric_host(library)
 
 
 def bind_analysis_dll(analysis_dll):
@@ -1039,6 +1082,7 @@ def sdk_versions(library_dir=None):
 
 __all__ = [
     "STATION_SIGNATURES", "ANALYSIS_SIGNATURES", "STATION_EXPORTS", "ANALYSIS_EXPORTS",
+    "METRIC_HOST_SIGNATURES", "METRIC_HOST_EXPORTS", "METRIC_HOST_CLOSE", "VOID_EXPORTS",
     "VERSION_PROBE_EXPORTS", "ABI_PROBE_EXPORTS", "BUILD_ID_PROBE_EXPORTS",
     "STOP_EXPORT", "ERROR_CONVENTION_ARGS",
     "bind_station_dll", "bind_analysis_dll", "call_sdk", "SdkCallError", "error_text",

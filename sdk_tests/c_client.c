@@ -2,6 +2,7 @@
 #include "IR_analysis.h"
 #include "IR_device.h"
 #include "IR_recipe.h"
+#include "IR_metric_host.h"
 #include "IR_plugin_abi.h"
 #include "IR_power_driver_abi.h"
 #include <math.h>
@@ -56,6 +57,12 @@ IR_ALIGN_PROBE(IRGjbDriftContext)
 IR_ALIGN_PROBE(IRGjbBurstMetrics)
 IR_ALIGN_PROBE(IRFlickerSummary)
 IR_ALIGN_PROBE(IRFft2dSummary)
+IR_ALIGN_PROBE(IRMetricHostOptions)
+IR_ALIGN_PROBE(IRMetricHostInput)
+IR_ALIGN_PROBE(IRMetricHostMap)
+IR_ALIGN_PROBE(IRMetricHostScalar)
+IR_ALIGN_PROBE(IRMetricHostRunOptions)
+IR_ALIGN_PROBE(IRMetricHostRunResult)
 #undef IR_ALIGN_PROBE
 
 #define IR_ALIGNOF(T) offsetof(struct IRAlign_##T, value)
@@ -257,6 +264,49 @@ static void irAbiDump(int layout)
     IR_FIELD(IRMetricPlugin, default_input_key);
     IR_FIELD(IRMetricPlugin, prepare);
     IR_FIELD(IRMetricPlugin, execute);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostOptions", sizeof(IRMetricHostOptions), IR_ALIGNOF(IRMetricHostOptions));
+    IR_FIELD(IRMetricHostOptions, struct_size);
+    IR_FIELD(IRMetricHostOptions, plugin_utf8_path);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostInput", sizeof(IRMetricHostInput), IR_ALIGNOF(IRMetricHostInput));
+    IR_FIELD(IRMetricHostInput, struct_size);
+    IR_FIELD(IRMetricHostInput, io_key);
+    IR_FIELD(IRMetricHostInput, view);
+    IR_FIELD(IRMetricHostInput, stamp_capacity);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostMap", sizeof(IRMetricHostMap), IR_ALIGNOF(IRMetricHostMap));
+    IR_FIELD(IRMetricHostMap, io_key);
+    IR_FIELD(IRMetricHostMap, data);
+    IR_FIELD(IRMetricHostMap, width);
+    IR_FIELD(IRMetricHostMap, height);
+    IR_FIELD(IRMetricHostMap, byte_capacity);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostScalar", sizeof(IRMetricHostScalar), IR_ALIGNOF(IRMetricHostScalar));
+    IR_FIELD(IRMetricHostScalar, io_key);
+    IR_FIELD(IRMetricHostScalar, unit);
+    IR_FIELD(IRMetricHostScalar, value);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostRunOptions", sizeof(IRMetricHostRunOptions), IR_ALIGNOF(IRMetricHostRunOptions));
+    IR_FIELD(IRMetricHostRunOptions, struct_size);
+    IR_FIELD(IRMetricHostRunOptions, method_name);
+    IR_FIELD(IRMetricHostRunOptions, params_json);
+    IR_FIELD(IRMetricHostRunOptions, geometry);
+    IR_FIELD(IRMetricHostRunOptions, inputs);
+    IR_FIELD(IRMetricHostRunOptions, input_count);
+    IR_FIELD(IRMetricHostRunOptions, maps);
+    IR_FIELD(IRMetricHostRunOptions, map_capacity);
+    IR_FIELD(IRMetricHostRunOptions, scalars);
+    IR_FIELD(IRMetricHostRunOptions, scalar_capacity);
+    IR_FIELD(IRMetricHostRunOptions, max_bytes);
+    IR_FIELD(IRMetricHostRunOptions, is_cancelled);
+    IR_FIELD(IRMetricHostRunOptions, cancel_ctx);
+    irAbiEndStruct();
+    irAbiBeginStruct("IRMetricHostRunResult", sizeof(IRMetricHostRunResult), IR_ALIGNOF(IRMetricHostRunResult));
+    IR_FIELD(IRMetricHostRunResult, struct_size);
+    IR_FIELD(IRMetricHostRunResult, maps_written);
+    IR_FIELD(IRMetricHostRunResult, scalars_written);
+    IR_FIELD(IRMetricHostRunResult, bytes_used);
     irAbiEndStruct();
     irAbiBeginStruct("IRPowerDriverDescriptor", sizeof(IRPowerDriverDescriptor), IR_ALIGNOF(IRPowerDriverDescriptor));
     IR_FIELD(IRPowerDriverDescriptor, abi_version);

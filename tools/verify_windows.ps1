@@ -441,17 +441,17 @@ Assert-True ($StationHeader -match 'IR_StationAbiVersion' -and $StationHeader -m
     "packaged IR_station.h is missing the ABI/build identity declarations"
 Assert-True ($AnalysisHeader -match 'IR_AnalysisAbiVersion' -and $AnalysisHeader -match 'IR_AnalysisBuildId') `
     "packaged IR_analysis.h is missing the ABI/build identity declarations"
-# ... and the shipped documentation/binding must describe the same export set (37 + 24 = 61).
+# ... and the shipped documentation/binding must describe the same export set (40 + 24 = 64).
 $ClientDocName = ([string][char]0x5BA2 + [char]0x6237 + [char]0x63A5 + [char]0x5165 + `
                   [char]0x8BF4 + [char]0x660E + ".md")
 $SdkDoc = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "SDK.md"), $Utf8NoBom)
 $ClientDoc = [System.IO.File]::ReadAllText((Join-Path $PkgRoot (Join-Path "docs" $ClientDocName)), $Utf8NoBom)
 $PkgLoader = [System.IO.File]::ReadAllText((Join-Path $PkgRoot "bindings\python\irsdk\loader.py"), $Utf8NoBom)
 foreach ($doc in @(@{ Name = "SDK.md"; Text = $SdkDoc }, @{ Name = "docs/$ClientDocName"; Text = $ClientDoc })) {
-    Assert-True ($doc.Text -match '61') "packaged $($doc.Name) must document the 61-export ABI"
+    Assert-True ($doc.Text -match '64') "packaged $($doc.Name) must document the 64-export ABI"
     Assert-True ($doc.Text -notmatch '57 个导出|57 exports|57 exported') "packaged $($doc.Name) still documents the old 57-export ABI"
 }
-Assert-True ($PkgLoader -match '61 exported functions' -and $PkgLoader -notmatch '57 exported functions') `
+Assert-True ($PkgLoader -match '64 exported functions' -and $PkgLoader -notmatch '57 exported functions') `
     "packaged loader.py still describes the old 57-export ABI"
 Write-Host "  Extracted and verified $checkedManifestFiles files under: $PkgRoot"
 
@@ -582,7 +582,7 @@ $BindingSmoke = "import ctypes, sys; sys.path.insert(0, sys.argv[1]); import irs
     "libs = irsdk.load_sdk(); " + `
     "assert libs.station_version == sys.argv[2] == libs.analysis_version, (libs.station_version, libs.analysis_version); " + `
     "assert len(sizes) == 41, len(sizes); " + `
-    "assert len(irsdk.STATION_EXPORTS) == 37 and len(irsdk.ANALYSIS_EXPORTS) == 24; " + `
+    "assert len(irsdk.STATION_EXPORTS) == 40 and len(irsdk.ANALYSIS_EXPORTS) == 24; " + `
     "assert libs.abi_version == libs.station.IR_StationAbiVersion() == libs.analysis.IR_AnalysisAbiVersion(); " + `
     "assert libs.build_id == libs.station.IR_StationBuildId().decode() == libs.analysis.IR_AnalysisBuildId().decode(); " + `
     "assert '/' not in libs.build_id and '\\' not in libs.build_id and ':' not in libs.build_id; " + `

@@ -30,6 +30,7 @@ CMAKE_PACKAGE_FILES = (
 )
 REQUIRED_CUSTOMER_FILES = (
     "include/IR_types.h",
+    "include/IR_metric_host.h",
     "include/IR_plugin_abi.h",
     "include/IR_plugin_cxx.hpp",
     "include/IR_power_driver_abi.h",

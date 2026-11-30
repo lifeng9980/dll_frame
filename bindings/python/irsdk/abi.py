@@ -652,8 +652,44 @@ class IRFft2dSummary(c.Structure):
 
 
 
+
+class IRMetricHostOptions(c.Structure):
+    _fields_ = [("struct_size", I), ("plugin_utf8_path", c.c_char_p)]
+
+
+class IRMetricHostInput(c.Structure):
+    _fields_ = [("struct_size", I), ("io_key", c.c_char_p), ("view", IRSlotView),
+                ("stamp_capacity", I)]
+
+
+class IRMetricHostMap(c.Structure):
+    _fields_ = [("io_key", c.c_char_p), ("data", P(D)), ("width", I), ("height", I),
+                ("byte_capacity", U64)]
+
+
+class IRMetricHostScalar(c.Structure):
+    _fields_ = [("io_key", c.c_char_p), ("unit", c.c_char_p), ("value", D)]
+
+
+IRMetricHostCancel = c.CFUNCTYPE(I, c.c_void_p)
+
+
+class IRMetricHostRunOptions(c.Structure):
+    _fields_ = [("struct_size", I), ("method_name", c.c_char_p), ("params_json", c.c_char_p),
+                ("geometry", IRGeometry), ("inputs", P(IRMetricHostInput)),
+                ("input_count", U32), ("maps", P(IRMetricHostMap)), ("map_capacity", U32),
+                ("scalars", P(IRMetricHostScalar)), ("scalar_capacity", U32),
+                ("max_bytes", U64), ("is_cancelled", IRMetricHostCancel),
+                ("cancel_ctx", c.c_void_p)]
+
+
+class IRMetricHostRunResult(c.Structure):
+    _fields_ = [("struct_size", I), ("maps_written", U32), ("scalars_written", U32),
+                ("bytes_used", U64)]
+
+
 # --------------------------------------------------------------------------- ABI invariants
-# Windows x64 / LP64 sizes derived field-by-field from include/IR_*.h (all 41 public structs).
+# Windows x64 / LP64 sizes derived field-by-field from include/IR_*.h (all 47 public structs).
 EXPECTED_SIZES = {
     "IRGeometry": 12,
     "IRFrameStamp": 40,
@@ -696,6 +732,12 @@ EXPECTED_SIZES = {
     "IRGjbBurstMetrics": 168,
     "IRFlickerSummary": 48,
     "IRFft2dSummary": 64,
+    "IRMetricHostOptions": 16,
+    "IRMetricHostInput": 96,
+    "IRMetricHostMap": 32,
+    "IRMetricHostScalar": 24,
+    "IRMetricHostRunOptions": 112,
+    "IRMetricHostRunResult": 24,
 }
 
 

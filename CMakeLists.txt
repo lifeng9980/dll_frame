@@ -183,6 +183,7 @@ if(WIN32)
 endif()
 # 流程编排与算子插件：协调仪器、采集和独立的 IR_analysis 指标库。
 target_sources(IR_station PRIVATE
+    station/plugins/metric_host.cpp
     station/plugins/plugin_loader.cpp
     station/plugins/plugin_runtime.cpp
     station/procedures/measurement.cpp
@@ -329,6 +330,8 @@ if(BUILD_TESTING)
     target_link_libraries(discovery_test PRIVATE IR_station)
     add_test(NAME discovery COMMAND discovery_test)
     ir_add_metric_plugin(ir_test_plugin_good sdk_tests/plugins/test_plugin_good.cpp)
+    # The example plugin doubles as the standalone (Recipe-free) host fixture.
+    ir_add_metric_plugin(ir_test_plugin_mean_dn examples/plugins/mean_dn.cpp)
     ir_add_metric_plugin(ir_test_plugin_bad_abi sdk_tests/plugins/test_plugin_bad_abi.cpp)
     ir_add_metric_plugin(ir_test_plugin_duplicate sdk_tests/plugins/test_plugin_duplicate.cpp)
     ir_add_metric_plugin(ir_test_power_driver sdk_tests/plugins/mock_power_driver.cpp)
@@ -372,9 +375,11 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
     target_link_libraries(plugin_abi_test PRIVATE IR_station Threads::Threads)
     add_dependencies(plugin_abi_test
-        ir_test_plugin_good ir_test_plugin_bad_abi ir_test_plugin_duplicate)
+        ir_test_plugin_good ir_test_plugin_bad_abi ir_test_plugin_duplicate
+        ir_test_plugin_mean_dn)
     add_test(NAME plugin_abi COMMAND plugin_abi_test
-        "$<TARGET_FILE_DIR:ir_test_plugin_good>" "$<TARGET_FILE:IR_analysis>")
+        "$<TARGET_FILE_DIR:ir_test_plugin_good>" "$<TARGET_FILE:IR_analysis>"
+        "$<TARGET_FILE:ir_test_plugin_mean_dn>")
     add_test(NAME ir_capture_accept_list COMMAND "$<TARGET_FILE:ir_capture_accept>" --list)
     set_target_properties(${IR_TEST_TARGETS} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tests/bin")
@@ -424,7 +429,8 @@ if(BUILD_TESTING)
             --library-dir "$<TARGET_FILE_DIR:IR_station>"
             --expected-version "${PROJECT_VERSION}"
             --bindings-dir "${PROJECT_SOURCE_DIR}/bindings/python"
-            --examples-dir "${PROJECT_SOURCE_DIR}/examples")
+            --examples-dir "${PROJECT_SOURCE_DIR}/examples"
+            --mean-plugin "$<TARGET_FILE:ir_test_plugin_mean_dn>")
         set_tests_properties(python_binding_abi PROPERTIES TIMEOUT 120
             ENVIRONMENT "IR_TEST_C_COMPILER=${CMAKE_C_COMPILER}")
 
