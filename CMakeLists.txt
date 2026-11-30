@@ -183,6 +183,7 @@ if(WIN32)
 endif()
 # 流程编排与算子插件：协调仪器、采集和独立的 IR_analysis 指标库。
 target_sources(IR_station PRIVATE
+    station/plugins/plugin_loader.cpp
     station/plugins/plugin_runtime.cpp
     station/procedures/measurement.cpp
     station/procedures/recipe_json.cpp

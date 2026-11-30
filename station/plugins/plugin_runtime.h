@@ -1,6 +1,6 @@
 #pragma once
 
-#include "IR_plugin_abi.h"
+#include "plugin_loader.h"
 #include "station/procedures/metric_registry.h"
 
 #include <cstdint>
@@ -16,16 +16,6 @@
 #include <vector>
 
 namespace ir::plugins {
-
-struct LibraryHandle;
-
-struct LoadedMetricPlugin {
-    std::shared_ptr<LibraryHandle> library;
-    const IRMetricPlugin *descriptor{nullptr};
-    std::string pluginId;
-    std::string methodName;
-    std::string pluginFile;
-};
 
 struct PluginStepBinding {
     std::map<std::string, std::pair<std::string, ir::procedures::recipe::SlotKind>, std::less<>> inputs;
@@ -49,12 +39,7 @@ public:
     static bool isValidPluginMethodName(std::string_view methodName) noexcept;
 
 private:
-    int32_t loadLibrary(const std::filesystem::path &libraryPath, bool requireQuerySymbol,
-                        std::string *errOut);
-    int32_t loadFromDirectory(const std::filesystem::path &pluginDir, std::string *errOut);
-    std::optional<LoadedMetricPlugin> findMetric(std::string_view methodName) const;
-
-    std::unordered_map<std::string, LoadedMetricPlugin> metrics_;
+    PluginLibrary library_;
 };
 
 } // namespace ir::plugins
