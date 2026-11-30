@@ -460,6 +460,26 @@ def main():
             read_failure_json = json.dumps(read_failure_recipe).encode()
             check(sdk.IR_CheckRecipeJson(json.dumps(station).encode(), read_failure_json,
                                          error, len(error)))
+
+            # Pre-migration Step4 contract: one IT6332A instance must accept ``power_set`` on two
+            # channels at precheck time.  This is the static capability gate the HIL Step4
+            # ``--check`` entry used before moving to the Station side; it pins the existing
+            # contract only (no new capability) and must not touch the device.
+            dual_set_recipe = {
+                "schemav": 1,
+                "recipe_id": "serial-it6332a-dual-power-set",
+                "limits": [],
+                "steps": [
+                    {"id": "det_set", "type": "power_set", "device": "supply", "channel": 1,
+                     "voltage_v": 12.0, "current_limit_a": 2.0},
+                    {"id": "cool_set", "type": "power_set", "device": "supply", "channel": 2,
+                     "voltage_v": 12.0, "current_limit_a": 2.0},
+                ],
+            }
+            commands_before_check = len(commands)
+            check(sdk.IR_CheckRecipeJson(json.dumps(station).encode(),
+                                         json.dumps(dual_set_recipe).encode(), error, len(error)))
+            assert len(commands) == commands_before_check, commands[-4:]
             controller.drop_command = "INST:NSEL?"
             controller.drop_count = 4
             failed_output = root / "failed-run"
