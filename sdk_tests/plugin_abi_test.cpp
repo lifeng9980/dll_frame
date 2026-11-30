@@ -143,7 +143,6 @@ void testMetricHostNoRecipe(const fs::path &srcPluginDir, const fs::path &meanPl
     CHECK(host != nullptr);
 
     uint16_t pixels[2 * 2 * 2] = {0, 1, 2, 3, 4, 5, 6, 7};
-    uint32_t widePixels[2 * 2 * 2] = {0, 1, 2, 3, 4, 5, 6, 7};
     IRFrameStamp stamps[2]{};
     stamps[0].sequence = 1;
     stamps[1].sequence = 2;
@@ -196,11 +195,31 @@ void testMetricHostNoRecipe(const fs::path &srcPluginDir, const fs::path &meanPl
     unknown.method_name = "plugin:example.absent";
     CHECK(IR_MetricHostRun(host, &unknown, &result, err, sizeof err) == IR_BAD_ARGUMENT);
 
-    // U32 batch is designed but not implemented -> explicit IR_UNSUPPORTED (never approximated).
+    // Packed U32 RAW batch (20-bit codes above 65535) matches Recipe v2 and must not narrow.
+    uint32_t wideCodes[2 * 2 * 2] = {70000, 100000, 200000, 0, 65537, 1048575, 300000, 1};
     IRMetricHostInput wide{};
-    makeInput(wide, IR_PLUGIN_SLOT_BATCH, IR_TYPE_U32, widePixels, sizeof widePixels, 2);
+    makeInput(wide, IR_PLUGIN_SLOT_BATCH, IR_TYPE_U32, wideCodes, sizeof wideCodes, 2);
+    wide.view.valid_bits = 20;
     IRMetricHostRunOptions wideRun = makeRun(&wide, 1, nullptr, 0, &scalar, 1);
-    CHECK(IR_MetricHostRun(host, &wideRun, &result, err, sizeof err) == IR_UNSUPPORTED);
+    wideRun.geometry.valid_bits = 20;
+    scalar.value = 12345.0;
+    CHECK(IR_MetricHostRun(host, &wideRun, &result, err, sizeof err) == IR_OK);
+    CHECK(result.scalars_written == 1);
+    double wideSum = 0.0;
+    for (uint32_t code : wideCodes)
+        wideSum += code;
+    CHECK(std::abs(scalar.value - wideSum / 8.0) < 1e-9);
+
+    // 20-bit codes with a U16 view must be rejected (element width still validated).
+    IRMetricHostInput narrowed = batch;
+    narrowed.view.valid_bits = 20;
+    IRMetricHostRunOptions narrowedRun = makeRun(&narrowed, 1, nullptr, 0, &scalar, 1);
+    CHECK(IR_MetricHostRun(host, &narrowedRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+    CHECK(result.scalars_written == 0);
+    CHECK(std::abs(scalar.value - wideSum / 8.0) < 1e-9);
+
+    // Re-running after a rejection on the same host must still work (no sticky failure state).
+    CHECK(IR_MetricHostRun(host, &wideRun, &result, err, sizeof err) == IR_OK);
 
     // Non-batch input kinds are not implemented by this host version.
     IRMetricHostInput mapInput{};
@@ -337,6 +356,29 @@ void testMetricHostBoundaries(const fs::path &srcPluginDir, const fs::path &mean
     wideBits.view.valid_bits = 17;
     IRMetricHostRunOptions wideBitsRun = baseRun(&wideBits, &scalar);
     CHECK(IR_MetricHostRun(host, &wideBitsRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    // U32-specific element checks: bit width ceiling is 32 and the element width is 4 bytes.
+    uint32_t alignedU32[8] = {0};
+    IRMetricHostInput validU32 = baseInput();
+    validU32.view.array.data_type = IR_TYPE_U32;
+    validU32.view.array.data = alignedU32;
+    validU32.view.array.byte_size = sizeof alignedU32;
+    validU32.view.valid_bits = 20;
+    IRMetricHostInput u32Bits = validU32;
+    u32Bits.view.valid_bits = 33;
+    IRMetricHostRunOptions u32BitsRun = baseRun(&u32Bits, &scalar);
+    CHECK(IR_MetricHostRun(host, &u32BitsRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    IRMetricHostInput u32Short = validU32;
+    u32Short.view.array.byte_size -= 1;
+    IRMetricHostRunOptions u32ShortRun = baseRun(&u32Short, &scalar);
+    CHECK(IR_MetricHostRun(host, &u32ShortRun, &result, err, sizeof err) == IR_BAD_ARGUMENT);
+
+    IRMetricHostInput u32Misaligned = validU32;
+    u32Misaligned.view.array.data = reinterpret_cast<const char *>(alignedU32) + 2;
+    IRMetricHostRunOptions u32MisalignedRun = baseRun(&u32Misaligned, &scalar);
+    CHECK(IR_MetricHostRun(host, &u32MisalignedRun, &result, err, sizeof err) ==
+          IR_BAD_ARGUMENT);
 
     // Input view must match the run geometry.
     IRMetricHostInput wrongShape = baseInput();

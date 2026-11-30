@@ -5,10 +5,10 @@
  * Standalone (Recipe-free) single-invocation host for external v2 metric plugins.
  *
  * Scope of this ABI version: load one explicit plugin library (UTF-8 path), then run one
- * already-declared method with a typed U16 frame batch borrowed through IRSlotView. Outputs are
- * named: double maps and scalars. Byte-mask outputs, non-batch inputs (double map / byte mask /
- * drift context) and U32 batches are deliberately NOT implemented yet and are rejected with
- * IR_UNSUPPORTED instead of being silently approximated.
+ * already-declared method with a typed packed RAW frame batch (IR_TYPE_U16 or IR_TYPE_U32)
+ * borrowed through IRSlotView. Outputs are named: double maps and scalars. Byte-mask outputs and
+ * non-batch inputs (double map / byte mask / drift context) are deliberately NOT implemented yet
+ * and are rejected with IR_UNSUPPORTED instead of being silently approximated.
  *
  * Design rules:
  * - Every export is exception-safe: C++ exceptions never cross the extern "C" boundary and the
@@ -62,12 +62,13 @@ typedef struct IRMetricHostOptions {
     const char *plugin_utf8_path; /* one plugin library file (UTF-8, file, not directory) */
 } IRMetricHostOptions;
 
-/* One borrowed input slot. Only IR_PLUGIN_SLOT_BATCH with IR_TYPE_U16 is supported in this
- * version; every other kind/type is rejected with IR_UNSUPPORTED.
- * The view is validated before the plugin runs: data must be non-null and aligned for U16,
- * width/height must equal the run geometry, frames must be positive, valid_bits must be 0..16,
- * byte_size must cover frames*width*height*2, stamps must be non-null with stamp_capacity >=
- * frames, and opaque_data/opaque_byte_size must be zero for batch inputs. */
+/* One borrowed input slot. Only IR_PLUGIN_SLOT_BATCH with IR_TYPE_U16 or IR_TYPE_U32 is supported
+ * in this version; every other kind/type is rejected with IR_UNSUPPORTED (never approximated).
+ * The view is validated before the plugin runs: data must be non-null and aligned for the element
+ * size (2 or 4 bytes), width/height must equal the run geometry, frames must be positive,
+ * valid_bits must be within 0..16 (U16) or 0..32 (U32), byte_size must cover
+ * frames*width*height*element_size, stamps must be non-null with stamp_capacity >= frames, and
+ * opaque_data/opaque_byte_size must be zero for batch inputs. */
 typedef struct IRMetricHostInput {
     int32_t struct_size;     /* sizeof(IRMetricHostInput) */
     const char *io_key;      /* plugin input key (e.g. "frames") */

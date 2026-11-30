@@ -539,16 +539,22 @@ int32_t validateInputView(const IRMetricHostInput &input, IRGeometry geometry,
         why = "input slot kind is not supported by the standalone host (batch only)";
         return IR_UNSUPPORTED;
     }
-    if (view.array.data_type != IR_TYPE_U16) {
-        why = "only U16 batch inputs are supported by the standalone host";
+    // Packed RAW batches: U16 and U32 are the two wire formats Recipe v2 also accepts.
+    uint64_t elementBytes = 0;
+    switch (view.array.data_type) {
+    case IR_TYPE_U16: elementBytes = sizeof(uint16_t); break;
+    case IR_TYPE_U32: elementBytes = sizeof(uint32_t); break;
+    default:
+        why = "only U16/U32 packed batch inputs are supported by the standalone host";
         return IR_UNSUPPORTED;
     }
     if (view.array.data == nullptr) {
         why = "input array data is null";
         return IR_BAD_ARGUMENT;
     }
-    if (reinterpret_cast<uintptr_t>(view.array.data) % alignof(uint16_t) != 0) {
-        why = "input array data is not aligned for U16";
+    if (reinterpret_cast<uintptr_t>(view.array.data) % elementBytes != 0) {
+        why = std::string("input array data is not aligned for ") +
+              (view.array.data_type == IR_TYPE_U16 ? "U16" : "U32");
         return IR_BAD_ARGUMENT;
     }
     if (view.array.width <= 0 || view.array.height <= 0 || view.array.frames <= 0) {
@@ -559,8 +565,10 @@ int32_t validateInputView(const IRMetricHostInput &input, IRGeometry geometry,
         why = "input geometry does not match the run geometry";
         return IR_BAD_ARGUMENT;
     }
-    if (view.valid_bits < 0 || view.valid_bits > 16) {
-        why = "input valid_bits must be within 0..16";
+    // valid_bits is the effective raw code width: it may not exceed the element width.
+    const int32_t maxBits = view.array.data_type == IR_TYPE_U16 ? 16 : 32;
+    if (view.valid_bits < 0 || view.valid_bits > maxBits) {
+        why = "input valid_bits must be within 0.." + std::to_string(maxBits);
         return IR_BAD_ARGUMENT;
     }
     if (view.stamps == nullptr) {
@@ -579,8 +587,8 @@ int32_t validateInputView(const IRMetricHostInput &input, IRGeometry geometry,
     if (!checkedMul(static_cast<uint64_t>(view.array.width),
                     static_cast<uint64_t>(view.array.height), count) ||
         !checkedMul(count, static_cast<uint64_t>(view.array.frames), count) ||
-        !checkedMul(count, sizeof(uint16_t), count) || view.array.byte_size < count) {
-        why = "input byte_size is smaller than frames*width*height*2";
+        !checkedMul(count, elementBytes, count) || view.array.byte_size < count) {
+        why = "input byte_size is smaller than frames*width*height*element_size";
         return IR_BAD_ARGUMENT;
     }
     return IR_OK;
