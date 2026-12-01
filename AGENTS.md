@@ -80,3 +80,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify_windows.ps1 -
 - **L5 → L0 源码追踪**：`examples/ir_recipe_cli.cpp` → `include/IR_recipe.h` → `station/procedures/recipe_json.cpp` → `recipe_{parse,instruments,runner}.cpp` → `recipe_metrics.cpp` + `metrics_{basic,standard}.cpp` → `analysis/*.cpp`。
 - **调试与产物目录**：Windows Debug 统一使用 Ninja 和 `实验/build-debug`，产物放在 `bin`、`bin/plugins`、`lib`、`lib/plugins` 和 `tests/bin`。各轮迭代复用该目录。VS Code `F5` 从仓库根目录运行 `ir_run_recipe.exe --run --station 实验/debug_tc002a/station.json --recipe 实验/debug_tc002a/recipe.json --output 实验/debug_tc002a/out_dbg`。
 - **客户包**：Windows 安装与打包使用 Ninja 的 `windows-release` 和 `实验/build-release`。默认离线 CTest 使用临时合成 RAW。
+
+---
+
+## 5. pstack 触发与对抗性审查
+
+本项目使用 pstack 的 `interrogate`、`reframe`、`unslop` 工作流。执行前读取当前环境对应技能的 `SKILL.md`，使用实际可用的入口。
+
+| 触发条件 | 必须执行的工作流 |
+|---|---|
+| 用户要求对抗性审查、多模型审查、挑战方案、压力证伪、查盲点，或明确调用 `interrogate` | 立即触发 `interrogate`，范围以用户要求为准 |
+| 变更涉及纯 C ABI、跨 DLL 边界、并发与线程归属、资源生命周期、取消与失败恢复、结果发布、动态库装载或客户包，准备合入或交付 | 完成实现和域回归后、合入或交付前，必须触发 `interrogate` |
+| 用户调用 `reframe`，或需求的 SDK／上位机归属和设计意图存在会影响实现的歧义 | 触发 `reframe`，依据当前源码和用户原始要求明确问题及职责 |
+| 用户调用 `unslop`，或准备交付新增、实质改写的客户说明和审查报告 | 触发 `unslop`，保留作者原意、术语及验证范围 |
+
+对抗性审查按以下要求执行。
+
+1. 主代理先明确预期行为、审查范围、基线提交和完整差异，将相关未提交改动纳入同一冻结快照，并记录文件清单及哈希。
+2. 至少安排两位独立审查代理，分别从边界输入、生命周期／故障交错、契约／兼容性等角度证伪。每位使用独立 worktree 和自己的 scratch，开测前核对同一快照。实施者自检单独记录，独立审查代理先形成反例和实测结论，再交叉核对其他报告。依据当前代理配置选择审查者，可用时使用不同模型家族。
+3. 审查者保留真实入口和关键状态机，用局部回归、受控替身、回放或已有命令输出验证反例。每项发现必须给出预期、完整命令、实际输出、退出码和证据路径。纯文档问题用路径、命令和交叉引用核验。审查阶段只写各自的临时验证材料和报告，修复由主代理汇总处理。
+4. 主代理在相同快照独立复跑安全可执行的失败检查，确认反例与预期矛盾后保留发现，按根因去重。报告记录被排除的发现及原因、已执行范围、受阻检查和未验证项。修复后重新冻结，复跑反例及受影响域回归。
+5. 收到代理完成通知后核对实际差异与原始证据，再作合入判断。SDK 功能回归继续归口 CMake／CTest，临时证伪脚本只承担独立审查证据。实机操作遵循当前用户授权和台架规程。
+6. 技能入口、独立隔离或审查者数量不足时，先查找当前可用替代入口，报告实际限制并继续可执行工作，将缺失环节明确标为未执行。
